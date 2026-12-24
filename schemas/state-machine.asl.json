@@ -1,0 +1,249 @@
+{
+  "Comment": "Enterprise Rustification Pipeline — Standard Workflow (shared by Step Functions Local & AWS Step Functions)",
+  "StartAt": "MarkRustifying",
+  "States": {
+    "MarkRustifying": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sqs:sendMessage",
+      "Comment": "Emit lifecycle status update (RUSTIFYING) to DB updater; locally routed via relay/callback endpoint",
+      "Parameters": {
+        "QueueUrl.$": "$.config.statusQueueUrl",
+        "MessageBody": {
+          "run_id.$": "$.run_id",
+          "app_id.$": "$.app_id",
+          "overall_stage": "RUSTIFYING",
+          "conversion_status": "CONVERTING"
+        }
+      },
+      "ResultPath": "$.statusAck",
+      "Next": "InvokeRustificationService"
+    },
+    "InvokeRustificationService": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
+      "Comment": "Local: picked up by rustify-cli wrapper (rust-anything). AWS: picked up by Rustification Service adapter.",
+      "TimeoutSeconds": 86400,
+      "Parameters": {
+        "QueueUrl.$": "$.config.conversionQueueUrl",
+        "MessageBody": {
+          "run_id.$": "$.run_id",
+          "app_id.$": "$.app_id",
+          "source_tag.$": "$.source_tag",
+          "s3_origin_uri.$": "$.s3_origin_uri",
+          "s3_dest_prefix.$": "$.s3_dest_prefix",
+          "conversion_mode.$": "$.conversion_mode",
+          "task_token.$": "$$.Task.Token"
+        }
+      },
+      "ResultPath": "$.conversion",
+      "Retry": [
+        {
+          "ErrorEquals": ["TransientServiceError"],
+          "IntervalSeconds": 10,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "MarkConversionFailed"
+        }
+      ],
+      "Next": "CheckConversionOutcome"
+    },
+    "CheckConversionOutcome": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Or": [
+            {
+              "Variable": "$.conversion.status",
+              "StringEquals": "VALIDATED"
+            },
+            {
+              "Variable": "$.conversion.status",
+              "StringEquals": "NOT_VALIDATED"
+            }
+          ],
+          "Next": "RunParallelValidations"
+        }
+      ],
+      "Default": "MarkConversionFailed"
+    },
+    "RunParallelValidations": {
+      "Type": "Parallel",
+      "Comment": "All four configurable tracks run in parallel. Locally, job-dispatcher enforces MAX_CONCURRENT_JOBS for RAM safety.",
+      "ResultPath": "$.validationResults",
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "AggregateAndGate"
+        }
+      ],
+      "Branches": [
+        {
+          "StartAt": "Job_LeanAllium",
+          "States": {
+            "Job_LeanAllium": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
+              "TimeoutSeconds": 3600,
+              "Parameters": {
+                "QueueUrl.$": "$.config.validationQueueUrl",
+                "MessageBody": {
+                  "run_id.$": "$.run_id",
+                  "app_id.$": "$.app_id",
+                  "job_type": "LEAN_ALLIUM",
+                  "s3_origin_uri.$": "$.s3_origin_uri",
+                  "s3_dest_uri.$": "$.conversion.s3_dest_uri",
+                  "task_token.$": "$$.Task.Token"
+                }
+              },
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "Job_UnitAndBDD",
+          "States": {
+            "Job_UnitAndBDD": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
+              "TimeoutSeconds": 3600,
+              "Parameters": {
+                "QueueUrl.$": "$.config.validationQueueUrl",
+                "MessageBody": {
+                  "run_id.$": "$.run_id",
+                  "app_id.$": "$.app_id",
+                  "job_type": "UNIT_BDD",
+                  "s3_origin_uri.$": "$.s3_origin_uri",
+                  "s3_dest_uri.$": "$.conversion.s3_dest_uri",
+                  "task_token.$": "$$.Task.Token"
+                }
+              },
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "Job_SecurityAndQuality",
+          "States": {
+            "Job_SecurityAndQuality": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
+              "TimeoutSeconds": 3600,
+              "Parameters": {
+                "QueueUrl.$": "$.config.validationQueueUrl",
+                "MessageBody": {
+                  "run_id.$": "$.run_id",
+                  "app_id.$": "$.app_id",
+                  "job_type": "SECURITY_QUALITY",
+                  "s3_dest_uri.$": "$.conversion.s3_dest_uri",
+                  "task_token.$": "$$.Task.Token"
+                }
+              },
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "Job_PerfContractDast",
+          "States": {
+            "Job_PerfContractDast": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
+              "TimeoutSeconds": 3600,
+              "Parameters": {
+                "QueueUrl.$": "$.config.validationQueueUrl",
+                "MessageBody": {
+                  "run_id.$": "$.run_id",
+                  "app_id.$": "$.app_id",
+                  "job_type": "PERF_CONTRACT_DAST",
+                  "s3_origin_uri.$": "$.s3_origin_uri",
+                  "s3_dest_uri.$": "$.conversion.s3_dest_uri",
+                  "task_token.$": "$$.Task.Token"
+                }
+              },
+              "End": true
+            }
+          }
+        }
+      ],
+      "Next": "AggregateAndGate"
+    },
+    "AggregateAndGate": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
+      "Comment": "Evaluates required job outcomes + no-unsafe policy + rust-anything gate, writes gate_status to Postgres.",
+      "TimeoutSeconds": 600,
+      "Parameters": {
+        "QueueUrl.$": "$.config.gateQueueUrl",
+        "MessageBody": {
+          "run_id.$": "$.run_id",
+          "app_id.$": "$.app_id",
+          "conversion.$": "$.conversion",
+          "validationResults.$": "$.validationResults",
+          "task_token.$": "$$.Task.Token"
+        }
+      },
+      "ResultPath": "$.gate",
+      "Next": "EvaluateGateDecision"
+    },
+    "EvaluateGateDecision": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.gate.decision",
+          "StringEquals": "PASS",
+          "Next": "BuildPackageAndStage"
+        },
+        {
+          "Variable": "$.gate.decision",
+          "StringEquals": "NEEDS_REVIEW",
+          "Next": "MarkNeedsReview"
+        }
+      ],
+      "Default": "MarkGateFailed"
+    },
+    "BuildPackageAndStage": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
+      "Comment": "Builds static musl/distroless image, generates SBOM, signs, pushes to OCI/ECR, deploys to staging & runs readiness tests.",
+      "TimeoutSeconds": 3600,
+      "Parameters": {
+        "QueueUrl.$": "$.config.stagingQueueUrl",
+        "MessageBody": {
+          "run_id.$": "$.run_id",
+          "app_id.$": "$.app_id",
+          "target_tag.$": "$.target_tag",
+          "s3_dest_uri.$": "$.conversion.s3_dest_uri",
+          "task_token.$": "$$.Task.Token"
+        }
+      },
+      "ResultPath": "$.staging",
+      "Next": "ReadyForCanaryRollout"
+    },
+    "ReadyForCanaryRollout": {
+      "Type": "Succeed",
+      "Comment": "Hands off to Argo Rollouts (1% -> 10% -> 70% -> 100%) after Release Readiness Go approval in Admin Panel."
+    },
+    "MarkNeedsReview": {
+      "Type": "Fail",
+      "Error": "GateNeedsReview",
+      "Cause": "One or more validation tracks returned NEEDS_REVIEW or conversion was NOT_VALIDATED."
+    },
+    "MarkGateFailed": {
+      "Type": "Fail",
+      "Error": "GateFailed",
+      "Cause": "Required validation or security gate failed (e.g., unsafe code, CVEs, failing BDD/contract tests)."
+    },
+    "MarkConversionFailed": {
+      "Type": "Fail",
+      "Error": "ConversionFailed",
+      "Cause": "Rustification conversion service failed or timed out."
+    }
+  }
+}

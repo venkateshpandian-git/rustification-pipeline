@@ -1,0 +1,12 @@
+.DS_Store
+*.log
+*.env
+.env.*
+target/
+bin/
+dist/
+node_modules/
+__pycache__/
+.venv/
+tmp/
+*.tmp
