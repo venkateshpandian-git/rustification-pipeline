@@ -1,0 +1,233 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: job-dispatcher
+  namespace: platform
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: validation-job-runner
+  namespace: validation
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: job-dispatcher-validation
+  namespace: validation
+subjects:
+  - kind: ServiceAccount
+    name: job-dispatcher
+    namespace: platform
+roleRef:
+  kind: Role
+  name: validation-job-runner
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: intake-api
+  namespace: platform
+spec:
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+  selector:
+    app: intake-api
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: intake-api
+  namespace: platform
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: intake-api
+  template:
+    metadata:
+      labels:
+        app: intake-api
+    spec:
+      containers:
+        - name: intake-api
+          image: rustify-registry.localhost:5111/intake-api:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PORT
+              value: "8080"
+            - name: DB_URL
+              value: "postgresql://rustify:rustify_local@postgres.platform.svc.cluster.local:5432/rustify"
+            - name: S3_ENDPOINT
+              value: "http://minio.platform.svc.cluster.local:9000"
+            - name: S3_BUCKET
+              value: "rustification-landing"
+            - name: SFN_ENDPOINT
+              value: "http://sfn-local.platform.svc.cluster.local:8083"
+            - name: REPO_PROVIDER
+              value: "LOCAL_MOCK"
+            - name: DISPATCHER_URL
+              value: "http://job-dispatcher.platform.svc.cluster.local:8084"
+          ports:
+            - containerPort: 8080
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              memory: 96Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: event-relay
+  namespace: platform
+spec:
+  ports:
+    - name: http
+      port: 8082
+      targetPort: 8082
+  selector:
+    app: event-relay
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: event-relay
+  namespace: platform
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: event-relay
+  template:
+    metadata:
+      labels:
+        app: event-relay
+    spec:
+      containers:
+        - name: event-relay
+          image: rustify-registry.localhost:5111/event-relay:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PORT
+              value: "8082"
+            - name: SFN_ENDPOINT
+              value: "http://sfn-local.platform.svc.cluster.local:8083"
+            - name: INTAKE_API_URL
+              value: "http://intake-api.platform.svc.cluster.local:8080"
+          ports:
+            - containerPort: 8082
+          resources:
+            requests:
+              cpu: 10m
+              memory: 20Mi
+            limits:
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: job-dispatcher
+  namespace: platform
+spec:
+  ports:
+    - name: http
+      port: 8084
+      targetPort: 8084
+  selector:
+    app: job-dispatcher
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: job-dispatcher
+  namespace: platform
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: job-dispatcher
+  template:
+    metadata:
+      labels:
+        app: job-dispatcher
+    spec:
+      serviceAccountName: job-dispatcher
+      containers:
+        - name: job-dispatcher
+          image: rustify-registry.localhost:5111/job-dispatcher:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PORT
+              value: "8084"
+            - name: EXECUTION_MODE
+              value: "K8S"
+            - name: VALIDATION_NAMESPACE
+              value: "validation"
+            - name: MAX_CONCURRENT_JOBS
+              value: "2"
+            - name: INTAKE_API_URL
+              value: "http://intake-api.platform.svc.cluster.local:8080"
+            - name: SFN_ENDPOINT
+              value: "http://sfn-local.platform.svc.cluster.local:8083"
+            - name: REGISTRY
+              value: "rustify-registry.localhost:5111"
+          ports:
+            - containerPort: 8084
+          resources:
+            requests:
+              cpu: 20m
+              memory: 24Mi
+            limits:
+              memory: 64Mi
+---
+# Expose Admin Panel + Intake API via built-in K3s Traefik at http://localhost:8080/admin
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: admin-panel
+  namespace: platform
+spec:
+  ingressClassName: traefik
+  rules:
+    - http:
+        paths:
+          - path: /admin
+            pathType: Prefix
+            backend:
+              service:
+                name: intake-api
+                port:
+                  number: 8080
+          - path: /api/v1/apps
+            pathType: Prefix
+            backend:
+              service:
+                name: intake-api
+                port:
+                  number: 8080
+          - path: /api/v1/runs
+            pathType: Prefix
+            backend:
+              service:
+                name: intake-api
+                port:
+                  number: 8080
+          - path: /api/v1/reports
+            pathType: Prefix
+            backend:
+              service:
+                name: intake-api
+                port:
+                  number: 8080

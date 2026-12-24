@@ -1,0 +1,27 @@
+-- Allium behavioral specification for the reference Quote Service
+entity QuoteRequest {
+    amount: Decimal
+    tier: Enum(standard, silver, gold)
+}
+
+entity QuoteResult {
+    amount: Decimal
+    tier: String
+    discount: Decimal
+    total: Decimal
+    runtime: String
+}
+
+rule CalculateQuote {
+    when: GET /api/v1/quote(amount, tier)
+    requires: amount >= 0
+    ensures:
+        tier == "gold"     => discount == amount * 0.15
+        tier == "silver"   => discount == amount * 0.10
+        tier == "standard" => discount == 0
+        total == amount - discount
+}
+
+invariant NonNegativeTotal {
+    always: QuoteResult.total >= 0 and QuoteResult.discount <= QuoteResult.amount
+}

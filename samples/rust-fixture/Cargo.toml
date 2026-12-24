@@ -1,0 +1,9 @@
+[package]
+name = "rust-quote-fixture"
+version = "1.2.0"
+edition = "2021"
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true

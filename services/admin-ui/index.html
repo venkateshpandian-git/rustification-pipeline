@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Rustification Pipeline — Admin &amp; CISO Portal</title>
+  <link rel="stylesheet" href="/admin/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>Enterprise Rustification Pipeline</h1>
+      <p class="subtitle">Portfolio Onboarding • Code Freeze • Validation Gating • Canary Rollout (Java/.NET → Rust)</p>
+    </div>
+    <div class="topbar-actions">
+      <button class="btn btn-secondary" id="refreshBtn">Refresh</button>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="tab active" data-view="executive">Executive Summary</button>
+    <button class="tab" data-view="intake">Intake &amp; Code Freeze</button>
+    <button class="tab" data-view="runs">Run Detail &amp; Validation</button>
+    <button class="tab" data-view="staging">Staging &amp; Readiness</button>
+    <button class="tab" data-view="rollout">Canary Rollout</button>
+    <button class="tab" data-view="audit">Audit &amp; Evidence</button>
+  </nav>
+
+  <main class="container">
+    <!-- 1. Executive Summary -->
+    <section class="view active" id="view-executive">
+      <div class="kpi-grid" id="execKpis"></div>
+      <div class="grid-2">
+        <div class="card">
+          <h3>Portfolio Stage Funnel</h3>
+          <div id="stageFunnel"></div>
+        </div>
+        <div class="card">
+          <h3>Language &amp; Freeze Compliance</h3>
+          <div id="langFreeze"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. Intake & Code Freeze -->
+    <section class="view" id="view-intake">
+      <div class="card">
+        <div class="card-header">
+          <h3>Onboarded Repositories &amp; Code Freeze Status</h3>
+          <span class="hint">Freeze checks verify reachability, read-only status, and post-freeze SHA drift.</span>
+        </div>
+        <table class="table" id="appsTable">
+          <thead>
+            <tr>
+              <th>App</th><th>Owner / Wave</th><th>Stack / Runtime</th><th>LOC / Deps</th>
+              <th>Reachable</th><th>Freeze / Read-Only</th><th>Latest Tag / Attempt</th><th>Actions</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 3. Run Detail & Validation -->
+    <section class="view" id="view-runs">
+      <div class="card">
+        <div class="card-header">
+          <h3>Migration Run History &amp; Validation Matrix</h3>
+          <select id="runPicker" class="select"></select>
+        </div>
+        <div id="runMeta" class="meta-bar"></div>
+        <table class="table" id="jobsTable">
+          <thead>
+            <tr><th>Job</th><th>Status</th><th>Required</th><th>Key Telemetry</th><th>Report URI</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 4. Staging & Readiness -->
+    <section class="view" id="view-staging">
+      <div class="card" id="stagingCard">
+        <h3>Staging Artifact &amp; Release Readiness (Go / No-Go)</h3>
+        <div id="stagingBody">Select a migration run in the Run Detail tab.</div>
+      </div>
+    </section>
+
+    <!-- 5. Canary Rollout -->
+    <section class="view" id="view-rollout">
+      <div class="card">
+        <h3>Progressive Canary Rollout Control (Legacy vs. Rust)</h3>
+        <div id="rolloutBody">Select a migration run in the Run Detail tab.</div>
+      </div>
+    </section>
+
+    <!-- 6. Audit & Evidence -->
+    <section class="view" id="view-audit">
+      <div class="card">
+        <div class="card-header">
+          <h3>Immutable Audit Log &amp; CISO Evidence Export</h3>
+          <button class="btn btn-primary" id="exportEvidenceBtn">Download Evidence Bundle (JSON)</button>
+        </div>
+        <table class="table" id="auditTable">
+          <thead>
+            <tr><th>Time</th><th>Event</th><th>App</th><th>Run</th><th>Actor</th><th>Payload</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script src="/admin/app.js"></script>
+</body>
+</html>

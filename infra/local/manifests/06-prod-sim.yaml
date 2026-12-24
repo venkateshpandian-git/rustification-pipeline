@@ -1,0 +1,121 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: legacy-quote-svc
+  namespace: prod-sim
+spec:
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+  selector:
+    app: quote-app
+    track: legacy
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: legacy-quote-app
+  namespace: prod-sim
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: quote-app
+      track: legacy
+  template:
+    metadata:
+      labels:
+        app: quote-app
+        track: legacy
+    spec:
+      containers:
+        - name: legacy
+          image: rustify-registry.localhost:5111/legacy-quote-app:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PORT
+              value: "8080"
+            - name: JAVA_TOOL_OPTIONS
+              value: "-Xmx256m"
+          ports:
+            - containerPort: 8080
+          resources:
+            requests:
+              cpu: 50m
+              memory: 192Mi
+            limits:
+              memory: 320Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rust-quote-svc
+  namespace: prod-sim
+spec:
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+  selector:
+    app: quote-app
+    track: rust
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rust-quote-app
+  namespace: prod-sim
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: quote-app
+      track: rust
+  template:
+    metadata:
+      labels:
+        app: quote-app
+        track: rust
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+      containers:
+        - name: rust
+          image: rustify-registry.localhost:5111/rust-quote-app:local
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          env:
+            - name: PORT
+              value: "8080"
+          ports:
+            - containerPort: 8080
+          resources:
+            requests:
+              cpu: 10m
+              memory: 12Mi
+            limits:
+              memory: 32Mi
+---
+# Reference Argo Rollout CRD (matches CISO slide ladder: 1% -> 10% -> 70% -> 100%)
+# Applied once Argo Rollouts controller is installed by bootstrap.sh
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: rust-canary-slo
+  namespace: prod-sim
+spec:
+  metrics:
+    - name: error-rate-pct
+      interval: 30s
+      successCondition: result[0] <= 1.0
+      failureLimit: 2
+      provider:
+        prometheus:
+          address: http://victoriametrics.rollout.svc.cluster.local:8428
+          query: |
+            100 * (sum(rate(http_requests_total{app="rust-quote",status=~"5.."}[1m])) or vector(0))
+            / clamp_min(sum(rate(http_requests_total{app="rust-quote"}[1m])), 1)

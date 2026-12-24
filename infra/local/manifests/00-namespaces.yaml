@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: platform
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: validation
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: staging
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: prod-sim
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: rollout
+---
+# Shared Cargo registry cache for ephemeral validation Jobs
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: cargo-cache-pvc
+  namespace: validation
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 2Gi

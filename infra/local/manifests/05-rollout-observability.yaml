@@ -1,0 +1,74 @@
+# Lightweight Prometheus-compatible telemetry (~60 MB) for Argo Rollouts analysis
+apiVersion: v1
+kind: Service
+metadata:
+  name: victoriametrics
+  namespace: rollout
+spec:
+  ports:
+    - name: http
+      port: 8428
+      targetPort: 8428
+  selector:
+    app: victoriametrics
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: victoriametrics
+  namespace: rollout
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: victoriametrics
+  template:
+    metadata:
+      labels:
+        app: victoriametrics
+    spec:
+      containers:
+        - name: victoriametrics
+          image: victoriametrics/victoria-metrics:v1.106.1
+          args:
+            - "-retentionPeriod=1d"
+            - "-memory.allowedPercent=40"
+          ports:
+            - containerPort: 8428
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              memory: 160Mi
+---
+# Built-in Traefik weighted split service (mirrors Internal ALB / Akamai weights: 99/1 -> 90/10 -> 30/70 -> 0/100)
+apiVersion: traefik.io/v1alpha1
+kind: TraefikService
+metadata:
+  name: quote-weighted-router
+  namespace: prod-sim
+spec:
+  weighted:
+    services:
+      - name: legacy-quote-svc
+        port: 8080
+        weight: 99
+      - name: rust-quote-svc
+        port: 8080
+        weight: 1
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: quote-canary-route
+  namespace: prod-sim
+spec:
+  entryPoints:
+    - web
+  routes:
+    - match: PathPrefix(`/api/v1/quote`) || PathPrefix(`/health`)
+      kind: Rule
+      services:
+        - name: quote-weighted-router
+          kind: TraefikService

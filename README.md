@@ -40,3 +40,36 @@ Documentation, implementation plan, technical specifications, schemas, and archi
 3. **Verify before rewriting, gate before staging:** `rustify-cli` wraps `erkamyaman/rust-anything` (`analyze → record → diff → gate`) alongside pluggable conversion modes (`fixture` for fast deterministic tests, `agent` for real conversions).
 4. **Identical workflow & rollout semantics across Local and AWS:** The same Step Functions ASL JSON, container images, PostgreSQL schema, and Argo Rollouts progressive delivery specs run locally (`k3d` + Podman) and on AWS (EKS).
 5. **Runtime-free Rust artifacts, side-by-side execution:** Rust ships as a static binary (`FROM scratch` / `distroless/static`, zero JVM/.NET CLR), running alongside the legacy service during `1%/99% → 10%/90% → 70%/30% → 100%` canary rollout.
+
+---
+
+## Quick Start (Local Verification & `k3d` + Podman Cluster)
+
+### Run the end-to-end test suite immediately (no cluster needed)
+```bash
+python3 tests/test_end_to_end.py
+cd samples/rust-fixture && cargo test --offline
+```
+
+### Run the Admin Panel UI locally (zero-dep SQLite mode)
+```bash
+python3 services/intake-api/app.py
+# In a second terminal:
+./scripts/seed-demo.sh
+# Open http://localhost:8080/admin
+```
+
+### Spin up the full `k3d` (K3s) + Podman cluster
+```bash
+# One-time prerequisite on macOS (podman is already checked by bootstrap.sh):
+brew install k3d kubectl helm
+
+# Create single-node k3d cluster + local OCI registry + apply all manifests:
+./infra/local/bootstrap.sh
+
+# Clean up and free VM RAM when done:
+./infra/local/teardown.sh
+```
+
+> **Note on `rust-anything`:** Install `erkamyaman/rust-anything` when switching `rustify-cli` from `--mode fixture` to `--mode agent`:
+> `cargo install rust-anything` or `brew install erkamyaman/tap/rust-anything`.

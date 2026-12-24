@@ -1,0 +1,45 @@
+openapi: 3.0.3
+info:
+  title: Quote Service (Legacy Java / Migrated Rust)
+  version: "1.2.0"
+paths:
+  /health:
+    get:
+      summary: Health check
+      responses:
+        "200":
+          description: Service healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, runtime]
+                properties:
+                  status: { type: string }
+                  runtime: { type: string }
+  /api/v1/quote:
+    get:
+      summary: Calculate discounted quote
+      parameters:
+        - name: amount
+          in: query
+          required: true
+          schema: { type: number, minimum: 0 }
+        - name: tier
+          in: query
+          required: true
+          schema: { type: string, enum: [standard, silver, gold] }
+      responses:
+        "200":
+          description: Computed quote
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [amount, tier, discount, total, runtime]
+                properties:
+                  amount: { type: number }
+                  tier: { type: string }
+                  discount: { type: number }
+                  total: { type: number }
+                  runtime: { type: string }

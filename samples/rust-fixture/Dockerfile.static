@@ -1,0 +1,14 @@
+# Multi-stage runtime-free static Rust image (no JVM, no .NET CLR, ~10 MB)
+FROM rust:1.85-alpine AS builder
+RUN apk add --no-cache musl-dev
+WORKDIR /src
+COPY Cargo.toml ./
+COPY src ./src
+RUN cargo build --release
+
+FROM scratch
+USER 65532:65532
+COPY --from=builder /src/target/release/rust-quote-fixture /rust-quote-app
+ENV PORT=8080
+EXPOSE 8080
+ENTRYPOINT ["/rust-quote-app"]

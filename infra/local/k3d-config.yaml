@@ -1,0 +1,28 @@
+# k3d single-node K3s configuration for low-RAM local simulation (Podman backend)
+apiVersion: k3d.io/v1alpha5
+kind: Simple
+metadata:
+  name: rustify-local
+servers: 1
+agents: 0
+image: rancher/k3s:v1.31.4-k3s1
+ports:
+  # Traefik HTTP ingress -> localhost:8080 (Admin UI + Canary Traffic)
+  - port: 8080:80
+    nodeFilters:
+      - loadbalancer
+registries:
+  create:
+    name: rustify-registry.localhost
+    host: "127.0.0.1"
+    hostPort: "5111"
+options:
+  k3s:
+    extraArgs:
+      # Disable optional addons to keep idle RAM ~650-850 MB
+      - arg: --disable=metrics-server
+        nodeFilters:
+          - server:0
+  kubeconfig:
+    updateDefaultKubeconfig: true
+    switchCurrentContext: true

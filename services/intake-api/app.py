@@ -1,0 +1,1117 @@
+#!/usr/bin/env python3
+"""
+Intake, Code Freeze, Migration Lifecycle, Rollout & Reporting API.
+
+Zero external dependencies required for local/SQLite mode.
+Uses PostgreSQL (psycopg2) automatically when DB_URL starts with postgresql://
+and psycopg2 is installed. Serves the Admin Panel UI at /admin.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import mimetypes
+import os
+import re
+import sqlite3
+import tarfile
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# RepoProvider Abstraction (Spec 01)
+# ---------------------------------------------------------------------------
+class LocalMockRepoProvider:
+    """Local reference-repo provider simulating GitHub reachability/freeze/SHA."""
+
+    def __init__(self, base_dir: str):
+        self.base_dir = Path(base_dir)
+
+    def check_reachability(self, repo_url: str) -> Tuple[bool, Optional[str]]:
+        if repo_url.startswith("file://"):
+            p = Path(repo_url[7:])
+            if p.exists():
+                return True, None
+            return False, f"Local path not found: {p}"
+        if repo_url.startswith("mock://"):
+            return True, None
+        return True, None
+
+    def check_read_only(self, app_row: Dict[str, Any]) -> Tuple[bool, str]:
+        is_ro = bool(app_row.get("is_read_only"))
+        if is_ro:
+            return True, "Mock repository branch protection enabled (read-only)."
+        return False, "Mock repository is currently writable."
+
+    def compute_snapshot(self, app_row: Dict[str, Any], tag: str) -> Tuple[bytes, str]:
+        repo_url = app_row["repo_url"]
+        buf = io.BytesIO()
+        if repo_url.startswith("file://") and Path(repo_url[7:]).is_dir():
+            src_dir = Path(repo_url[7:])
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                for path in sorted(src_dir.rglob("*")):
+                    if path.is_file() and ".git" not in path.parts and "target" not in path.parts:
+                        arcname = str(path.relative_to(src_dir))
+                        tf.add(str(path), arcname=arcname)
+        else:
+            meta = json.dumps(
+                {"app_id": app_row["app_id"], "tag": tag, "repo_url": repo_url},
+                indent=2,
+            ).encode("utf-8")
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                info = tarfile.TarInfo("repo-meta.json")
+                info.size = len(meta)
+                tf.addfile(info, io.BytesIO(meta))
+        raw = buf.getvalue()
+        return raw, sha256_bytes(raw)
+
+
+class GitHubRepoProvider:
+    """GitHub API adapter placeholder for AWS deployment."""
+
+    def __init__(self, token: Optional[str] = None):
+        self.token = token or os.environ.get("GITHUB_TOKEN", "")
+
+    def check_reachability(self, repo_url: str) -> Tuple[bool, Optional[str]]:
+        if not self.token:
+            return False, "GITHUB_TOKEN not configured"
+        return True, None
+
+    def check_read_only(self, app_row: Dict[str, Any]) -> Tuple[bool, str]:
+        return bool(app_row.get("is_read_only")), "Checked via GitHub API branch protection"
+
+    def compute_snapshot(self, app_row: Dict[str, Any], tag: str) -> Tuple[bytes, str]:
+        raise NotImplementedError("Use GitHub tarball download in AWS deployment")
+
+
+# ---------------------------------------------------------------------------
+# Storage Abstraction (local filesystem mirror or S3/MinIO)
+# ---------------------------------------------------------------------------
+class ObjectStore:
+    def __init__(self, bucket: str, local_root: str):
+        self.bucket = bucket
+        self.local_root = Path(local_root)
+        self.local_root.mkdir(parents=True, exist_ok=True)
+
+    def put_object(self, key: str, data: bytes) -> str:
+        key = key.lstrip("/")
+        target = self.local_root / self.bucket / key
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        return f"s3://{self.bucket}/{key}"
+
+    def get_object_path(self, s3_uri: str) -> Path:
+        prefix = f"s3://{self.bucket}/"
+        if not s3_uri.startswith(prefix):
+            raise ValueError(f"Unsupported S3 URI: {s3_uri}")
+        return self.local_root / self.bucket / s3_uri[len(prefix):]
+
+
+# ---------------------------------------------------------------------------
+# Database Layer (SQLite locally for zero-dep, Postgres schema compatible)
+# ---------------------------------------------------------------------------
+SQLITE_DDL = """
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS applications (
+    app_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    repo_url TEXT NOT NULL,
+    provider_type TEXT NOT NULL,
+    owner_team TEXT NOT NULL,
+    wave TEXT NOT NULL,
+    language TEXT NOT NULL,
+    framework TEXT,
+    runtime_version TEXT,
+    loc INTEGER,
+    dependency_count INTEGER,
+    is_reachable INTEGER NOT NULL DEFAULT 0,
+    freeze_state TEXT NOT NULL DEFAULT 'UNFROZEN',
+    is_read_only INTEGER NOT NULL DEFAULT 0,
+    latest_remote_sha TEXT,
+    last_checked_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS freeze_checks (
+    check_id TEXT PRIMARY KEY,
+    app_id TEXT NOT NULL REFERENCES applications(app_id) ON DELETE CASCADE,
+    is_reachable INTEGER NOT NULL,
+    is_read_only INTEGER NOT NULL,
+    observed_sha TEXT,
+    expected_sha TEXT,
+    drift_detected INTEGER NOT NULL DEFAULT 0,
+    exception_ticket TEXT,
+    notes TEXT,
+    checked_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS migration_runs (
+    run_id TEXT PRIMARY KEY,
+    app_id TEXT NOT NULL REFERENCES applications(app_id) ON DELETE CASCADE,
+    attempt_number INTEGER NOT NULL,
+    trigger_reason TEXT NOT NULL,
+    pre_freeze_tag TEXT,
+    source_tag TEXT NOT NULL,
+    target_tag TEXT,
+    source_commit_sha TEXT NOT NULL,
+    conversion_mode TEXT NOT NULL,
+    s3_source_uri TEXT,
+    s3_origin_uri TEXT NOT NULL,
+    s3_dest_uri TEXT,
+    execution_arn TEXT,
+    conversion_status TEXT NOT NULL DEFAULT 'PENDING',
+    gate_status TEXT NOT NULL DEFAULT 'PENDING',
+    overall_stage TEXT NOT NULL DEFAULT 'INTAKE',
+    triggered_by TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    completed_at TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE(app_id, attempt_number)
+);
+CREATE TABLE IF NOT EXISTS validation_jobs (
+    job_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES migration_runs(run_id) ON DELETE CASCADE,
+    job_type TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'QUEUED',
+    is_required INTEGER NOT NULL DEFAULT 1,
+    attempt INTEGER NOT NULL DEFAULT 1,
+    summary_json TEXT NOT NULL DEFAULT '{}',
+    report_s3_uri TEXT,
+    started_at TEXT,
+    finished_at TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE(run_id, job_type, attempt)
+);
+CREATE TABLE IF NOT EXISTS artifacts (
+    artifact_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL UNIQUE REFERENCES migration_runs(run_id) ON DELETE CASCADE,
+    registry_uri TEXT NOT NULL,
+    image_digest TEXT NOT NULL,
+    rust_version TEXT,
+    legacy_image_mb REAL,
+    rust_image_mb REAL,
+    sbom_s3_uri TEXT,
+    signed INTEGER NOT NULL DEFAULT 0,
+    staging_status TEXT NOT NULL DEFAULT 'PENDING',
+    readiness_decision TEXT NOT NULL DEFAULT 'PENDING',
+    approved_by TEXT,
+    approved_at TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rollouts (
+    rollout_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES migration_runs(run_id) ON DELETE CASCADE,
+    traffic_plane TEXT NOT NULL,
+    legacy_weight INTEGER NOT NULL DEFAULT 100,
+    rust_weight INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'SHADOWING',
+    error_rate_pct REAL,
+    p95_latency_ms REAL,
+    legacy_p95_ms REAL,
+    parity_diff_pct REAL,
+    rollback_reason TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS audit_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    app_id TEXT,
+    run_id TEXT,
+    actor TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+"""
+
+
+class Database:
+    def __init__(self, db_path: str):
+        self.db_path = db_path
+        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self.conn = sqlite3.connect(db_path, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        with self._lock:
+            self.conn.executescript(SQLITE_DDL)
+            self.conn.commit()
+
+    def execute(self, sql: str, params: Tuple[Any, ...] = ()) -> None:
+        with self._lock:
+            self.conn.execute(sql, params)
+            self.conn.commit()
+
+    def query_one(self, sql: str, params: Tuple[Any, ...] = ()) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self.conn.execute(sql, params).fetchone()
+            return dict(row) if row else None
+
+    def query_all(self, sql: str, params: Tuple[Any, ...] = ()) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(sql, params).fetchall()
+            return [dict(r) for r in rows]
+
+    def log_audit(
+        self,
+        actor: str,
+        event_type: str,
+        app_id: Optional[str] = None,
+        run_id: Optional[str] = None,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        self.execute(
+            "INSERT INTO audit_events (app_id, run_id, actor, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (app_id, run_id, actor, event_type, json.dumps(payload or {}), utc_now()),
+        )
+
+
+def normalize_app(row: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(row)
+    out["is_reachable"] = bool(out.get("is_reachable"))
+    out["is_read_only"] = bool(out.get("is_read_only"))
+    return out
+
+
+def normalize_job(row: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(row)
+    out["is_required"] = bool(out.get("is_required"))
+    if isinstance(out.get("summary_json"), str):
+        try:
+            out["summary_json"] = json.loads(out["summary_json"])
+        except json.JSONDecodeError:
+            out["summary_json"] = {}
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Application Core
+# ---------------------------------------------------------------------------
+class PipelineApp:
+    REQUIRED_JOBS = ["RUST_ANYTHING_GATE", "LEAN_ALLIUM", "UNIT_BDD", "SECURITY_QUALITY", "PERF_CONTRACT_DAST"]
+
+    def __init__(self, db_path: str, storage_root: str, bucket: str, ui_dir: str):
+        self.db = Database(db_path)
+        self.store = ObjectStore(bucket=bucket, local_root=storage_root)
+        self.ui_dir = Path(ui_dir)
+        self.local_provider = LocalMockRepoProvider(os.getcwd())
+        self.github_provider = GitHubRepoProvider()
+
+    def _provider_for(self, app_row: Dict[str, Any]):
+        if app_row.get("provider_type") == "GITHUB":
+            return self.github_provider
+        return self.local_provider
+
+    def onboard_app(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        required = ["app_id", "name", "repo_url", "owner_team", "wave", "language"]
+        missing = [k for k in required if not body.get(k)]
+        if missing:
+            return 400, {"error": f"Missing required fields: {', '.join(missing)}"}
+
+        app_id = body["app_id"]
+        now = utc_now()
+        provider_type = body.get("provider_type", "LOCAL_MOCK")
+        is_ro = 1 if body.get("is_read_only", False) else 0
+        freeze_state = "FROZEN" if is_ro else "UNFROZEN"
+        reachable, err = self.local_provider.check_reachability(body["repo_url"])
+        latest_sha = body.get("latest_remote_sha") or hashlib.sha1(f"{app_id}:{now}".encode()).hexdigest()[:12]
+
+        existing = self.db.query_one("SELECT app_id FROM applications WHERE app_id = ?", (app_id,))
+        if existing:
+            return 409, {"error": f"Application '{app_id}' already exists"}
+
+        self.db.execute(
+            """INSERT INTO applications (
+                app_id, name, repo_url, provider_type, owner_team, wave, language,
+                framework, runtime_version, loc, dependency_count, is_reachable,
+                freeze_state, is_read_only, latest_remote_sha, last_checked_at,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                app_id,
+                body["name"],
+                body["repo_url"],
+                provider_type,
+                body["owner_team"],
+                body["wave"],
+                body["language"].upper(),
+                body.get("framework"),
+                body.get("runtime_version"),
+                body.get("loc"),
+                body.get("dependency_count"),
+                1 if reachable else 0,
+                freeze_state,
+                is_ro,
+                latest_sha,
+                now,
+                now,
+                now,
+            ),
+        )
+        self.db.log_audit(
+            actor=body.get("actor", "admin"),
+            event_type="APP_ONBOARDED",
+            app_id=app_id,
+            payload={"language": body["language"].upper(), "wave": body["wave"], "reachable": reachable, "error": err},
+        )
+        return 201, self.get_app_detail(app_id)
+
+    def list_apps(self, filters: Dict[str, str]) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        for col in ("wave", "language", "freeze_state"):
+            if filters.get(col):
+                clauses.append(f"{col} = ?")
+                params.append(filters[col].upper() if col in ("language", "freeze_state") else filters[col])
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        apps = self.db.query_all(f"SELECT * FROM applications {where} ORDER BY app_id", tuple(params))
+        result = []
+        for a in apps:
+            item = normalize_app(a)
+            latest_run = self.db.query_one(
+                "SELECT * FROM migration_runs WHERE app_id = ? ORDER BY attempt_number DESC LIMIT 1",
+                (a["app_id"],),
+            )
+            item["latest_run"] = latest_run
+            result.append(item)
+        return result
+
+    def get_app_detail(self, app_id: str) -> Optional[Dict[str, Any]]:
+        row = self.db.query_one("SELECT * FROM applications WHERE app_id = ?", (app_id,))
+        if not row:
+            return None
+        app = normalize_app(row)
+        app["runs"] = self.db.query_all(
+            "SELECT * FROM migration_runs WHERE app_id = ? ORDER BY attempt_number DESC", (app_id,)
+        )
+        app["freeze_checks"] = self.db.query_all(
+            "SELECT * FROM freeze_checks WHERE app_id = ? ORDER BY checked_at DESC LIMIT 20", (app_id,)
+        )
+        return app
+
+    def run_freeze_check(self, app_id: str, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        row = self.db.query_one("SELECT * FROM applications WHERE app_id = ?", (app_id,))
+        if not row:
+            return 404, {"error": "Application not found"}
+
+        provider = self._provider_for(row)
+        reachable, err = provider.check_reachability(row["repo_url"])
+        is_ro, reason = provider.check_read_only(row)
+
+        latest_run = self.db.query_one(
+            "SELECT source_commit_sha FROM migration_runs WHERE app_id = ? ORDER BY attempt_number DESC LIMIT 1",
+            (app_id,),
+        )
+        expected_sha = latest_run["source_commit_sha"] if latest_run else row["latest_remote_sha"]
+        observed_sha = body.get("observed_sha") or row["latest_remote_sha"]
+        drift = bool(latest_run and observed_sha and expected_sha and observed_sha != expected_sha)
+
+        if drift:
+            new_state = "DRIFT_DETECTED"
+        elif row["freeze_state"] == "EXCEPTION_ONLY":
+            new_state = "EXCEPTION_ONLY"
+        elif is_ro:
+            new_state = "FROZEN"
+        else:
+            new_state = "UNFROZEN"
+
+        now = utc_now()
+        check_id = str(uuid.uuid4())
+        self.db.execute(
+            """INSERT INTO freeze_checks (
+                check_id, app_id, is_reachable, is_read_only, observed_sha, expected_sha,
+                drift_detected, exception_ticket, notes, checked_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                check_id,
+                app_id,
+                1 if reachable else 0,
+                1 if is_ro else 0,
+                observed_sha,
+                expected_sha,
+                1 if drift else 0,
+                body.get("exception_ticket"),
+                err or reason,
+                now,
+            ),
+        )
+        self.db.execute(
+            """UPDATE applications
+               SET is_reachable = ?, freeze_state = ?, latest_remote_sha = ?, last_checked_at = ?, updated_at = ?
+               WHERE app_id = ?""",
+            (1 if reachable else 0, new_state, observed_sha, now, now, app_id),
+        )
+        self.db.log_audit(
+            actor=body.get("actor", "admin"),
+            event_type="DRIFT_DETECTED" if drift else "FREEZE_CHECKED",
+            app_id=app_id,
+            payload={"reachable": reachable, "is_read_only": is_ro, "drift": drift, "observed_sha": observed_sha},
+        )
+        return 200, {
+            "check_id": check_id,
+            "app_id": app_id,
+            "is_reachable": reachable,
+            "is_read_only": is_ro,
+            "freeze_state": new_state,
+            "drift_detected": drift,
+            "observed_sha": observed_sha,
+            "expected_sha": expected_sha,
+            "notes": err or reason,
+        }
+
+    def override_freeze(self, app_id: str, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        row = self.db.query_one("SELECT * FROM applications WHERE app_id = ?", (app_id,))
+        if not row:
+            return 404, {"error": "Application not found"}
+
+        now = utc_now()
+        is_ro = row["is_read_only"]
+        freeze_state = row["freeze_state"]
+        latest_sha = body.get("latest_remote_sha") or row["latest_remote_sha"]
+        if "is_read_only" in body:
+            is_ro = 1 if body["is_read_only"] else 0
+            freeze_state = "FROZEN" if is_ro else "UNFROZEN"
+        if body.get("exception_ticket"):
+            freeze_state = "EXCEPTION_ONLY"
+        if body.get("latest_remote_sha") and body["latest_remote_sha"] != row["latest_remote_sha"]:
+            freeze_state = "DRIFT_DETECTED"
+
+        self.db.execute(
+            "UPDATE applications SET is_read_only = ?, freeze_state = ?, latest_remote_sha = ?, updated_at = ? WHERE app_id = ?",
+            (is_ro, freeze_state, latest_sha, now, app_id),
+        )
+        self.db.log_audit(
+            actor=body.get("actor", "admin"),
+            event_type="FREEZE_UPDATED",
+            app_id=app_id,
+            payload={
+                "is_read_only": bool(is_ro),
+                "freeze_state": freeze_state,
+                "exception_ticket": body.get("exception_ticket"),
+                "latest_remote_sha": latest_sha,
+            },
+        )
+        return 200, normalize_app(self.db.query_one("SELECT * FROM applications WHERE app_id = ?", (app_id,)))
+
+    def start_run(self, app_id: str, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        row = self.db.query_one("SELECT * FROM applications WHERE app_id = ?", (app_id,))
+        if not row:
+            return 404, {"error": "Application not found"}
+
+        trigger_reason = body.get("trigger_reason", "INITIAL").upper()
+        allow_exception = row["freeze_state"] == "EXCEPTION_ONLY" or trigger_reason == "ZERO_DAY_PATCH"
+        if not row["is_reachable"]:
+            return 409, {"error": "Repo is not reachable; run freeze-check first"}
+        if not row["is_read_only"] and not allow_exception:
+            return 409, {"error": "Code freeze required: repo must be read-only (or have an active zero-day exception)"}
+
+        last = self.db.query_one(
+            "SELECT MAX(attempt_number) AS max_att FROM migration_runs WHERE app_id = ?", (app_id,)
+        )
+        attempt_number = (last["max_att"] or 0) + 1
+        source_tag = body.get("source_tag") or f"v1.0.0-freeze-{attempt_number}"
+        pre_freeze_tag = body.get("pre_freeze_tag")
+        target_tag = body.get("target_tag") or f"{source_tag.replace('-freeze', '')}-rs{attempt_number}"
+        conversion_mode = body.get("conversion_mode", "FIXTURE").upper()
+
+        provider = self._provider_for(row)
+        tar_bytes, archive_sha = provider.compute_snapshot(row, source_tag)
+        commit_sha = body.get("source_commit_sha") or archive_sha[:12]
+
+        s3_source_uri = self.store.put_object(f"source/{app_id}/{source_tag}/repo.tar.gz", tar_bytes)
+        s3_origin_uri = self.store.put_object(f"origin/{app_id}/{source_tag}/repo.tar.gz", tar_bytes)
+        manifest = json.dumps(
+            {
+                "app_id": app_id,
+                "attempt_number": attempt_number,
+                "source_tag": source_tag,
+                "source_commit_sha": commit_sha,
+                "archive_sha256": archive_sha,
+                "language": row["language"],
+                "freeze_state": row["freeze_state"],
+                "created_at": utc_now(),
+            },
+            indent=2,
+        ).encode("utf-8")
+        self.store.put_object(f"origin/{app_id}/{source_tag}/manifest.json", manifest)
+
+        run_id = str(uuid.uuid4())
+        now = utc_now()
+        exec_arn = f"arn:aws:states:us-east-1:000000000000:execution:rustification:{run_id}"
+        self.db.execute(
+            """INSERT INTO migration_runs (
+                run_id, app_id, attempt_number, trigger_reason, pre_freeze_tag,
+                source_tag, target_tag, source_commit_sha, conversion_mode,
+                s3_source_uri, s3_origin_uri, execution_arn,
+                conversion_status, gate_status, overall_stage, triggered_by, started_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 'PENDING', 'INTAKE', ?, ?, ?)""",
+            (
+                run_id,
+                app_id,
+                attempt_number,
+                trigger_reason,
+                pre_freeze_tag,
+                source_tag,
+                target_tag,
+                commit_sha,
+                conversion_mode,
+                s3_source_uri,
+                s3_origin_uri,
+                exec_arn,
+                body.get("triggered_by", "admin"),
+                now,
+                now,
+            ),
+        )
+        # Seed validation job rows as QUEUED
+        for job_type in self.REQUIRED_JOBS:
+            self.db.execute(
+                """INSERT INTO validation_jobs (job_id, run_id, job_type, status, is_required, attempt, updated_at)
+                   VALUES (?, ?, ?, 'QUEUED', 1, 1, ?)""",
+                (str(uuid.uuid4()), run_id, job_type, now),
+            )
+        # Reset drift flag once a full re-run pins the new SHA
+        if row["freeze_state"] == "DRIFT_DETECTED":
+            next_freeze = "FROZEN" if row["is_read_only"] else "EXCEPTION_ONLY"
+            self.db.execute(
+                "UPDATE applications SET freeze_state = ?, latest_remote_sha = ?, updated_at = ? WHERE app_id = ?",
+                (next_freeze, commit_sha, now, app_id),
+            )
+        self.db.log_audit(
+            actor=body.get("triggered_by", "admin"),
+            event_type="RUN_STARTED",
+            app_id=app_id,
+            run_id=run_id,
+            payload={"attempt_number": attempt_number, "source_tag": source_tag, "trigger_reason": trigger_reason, "mode": conversion_mode},
+        )
+        return 201, self.get_run_detail(run_id)
+
+    def get_run_detail(self, run_id: str) -> Optional[Dict[str, Any]]:
+        run = self.db.query_one("SELECT * FROM migration_runs WHERE run_id = ?", (run_id,))
+        if not run:
+            return None
+        run["jobs"] = [
+            normalize_job(j)
+            for j in self.db.query_all(
+                "SELECT * FROM validation_jobs WHERE run_id = ? ORDER BY job_type", (run_id,)
+            )
+        ]
+        artifact = self.db.query_one("SELECT * FROM artifacts WHERE run_id = ?", (run_id,))
+        if artifact:
+            artifact["signed"] = bool(artifact.get("signed"))
+        run["artifact"] = artifact
+        run["rollout"] = self.db.query_one(
+            "SELECT * FROM rollouts WHERE run_id = ? ORDER BY updated_at DESC LIMIT 1", (run_id,)
+        )
+        run["rollout_history"] = self.db.query_all(
+            "SELECT * FROM rollouts WHERE run_id = ? ORDER BY updated_at DESC LIMIT 20", (run_id,)
+        )
+        return run
+
+    def report_job(self, run_id: str, job_type: str, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        run = self.db.query_one("SELECT * FROM migration_runs WHERE run_id = ?", (run_id,))
+        if not run:
+            return 404, {"error": "Migration run not found"}
+
+        status = body.get("status", "PASS").upper()
+        summary = body.get("summary_json", {})
+        report_s3_uri = body.get("report_s3_uri")
+        now = utc_now()
+
+        existing = self.db.query_one(
+            "SELECT job_id, started_at FROM validation_jobs WHERE run_id = ? AND job_type = ? ORDER BY attempt DESC LIMIT 1",
+            (run_id, job_type),
+        )
+        if existing:
+            started_at = existing["started_at"] or now
+            finished_at = now if status in ("PASS", "FAIL", "ERROR", "SKIPPED") else None
+            self.db.execute(
+                """UPDATE validation_jobs
+                   SET status = ?, summary_json = ?, report_s3_uri = ?, started_at = ?, finished_at = ?, updated_at = ?
+                   WHERE job_id = ?""",
+                (status, json.dumps(summary), report_s3_uri, started_at, finished_at, now, existing["job_id"]),
+            )
+        else:
+            self.db.execute(
+                """INSERT INTO validation_jobs (
+                    job_id, run_id, job_type, status, is_required, attempt, summary_json, report_s3_uri, started_at, finished_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)""",
+                (
+                    str(uuid.uuid4()),
+                    run_id,
+                    job_type,
+                    status,
+                    1 if body.get("is_required", True) else 0,
+                    json.dumps(summary),
+                    report_s3_uri,
+                    now,
+                    now if status in ("PASS", "FAIL", "ERROR", "SKIPPED") else None,
+                    now,
+                ),
+            )
+
+        # Sync conversion status & aggregate gate status automatically
+        if job_type == "RUST_ANYTHING_GATE":
+            conv_status = body.get("conversion_status") or ("VALIDATED" if status == "PASS" else "NOT_VALIDATED")
+            s3_dest = body.get("s3_dest_uri") or run["s3_dest_uri"]
+            self.db.execute(
+                "UPDATE migration_runs SET conversion_status = ?, s3_dest_uri = ?, overall_stage = 'VALIDATING', updated_at = ? WHERE run_id = ?",
+                (conv_status, s3_dest, now, run_id),
+            )
+
+        if body.get("evaluate_gate", True):
+            self._evaluate_gate(run_id)
+
+        self.db.log_audit(
+            actor=body.get("actor", job_type),
+            event_type=f"JOB_{status}",
+            app_id=run["app_id"],
+            run_id=run_id,
+            payload={"job_type": job_type, "summary": summary},
+        )
+        return 200, self.get_run_detail(run_id)
+
+    def _evaluate_gate(self, run_id: str) -> None:
+        run = self.db.query_one("SELECT * FROM migration_runs WHERE run_id = ?", (run_id,))
+        if not run:
+            return
+        jobs = [
+            normalize_job(j)
+            for j in self.db.query_all(
+                "SELECT * FROM validation_jobs WHERE run_id = ? AND is_required = 1", (run_id,)
+            )
+        ]
+        core = [j for j in jobs if j["job_type"] in self.REQUIRED_JOBS]
+        if any(j["status"] in ("FAIL", "ERROR") for j in core):
+            # Hard-fail immediately if security/unit/contract fails
+            gate = "FAIL"
+            stage = "FAILED"
+            # Special case: only RUST_ANYTHING_GATE not validated without hard failures -> NEEDS_REVIEW
+            hard_fails = [j for j in core if j["status"] in ("FAIL", "ERROR") and j["job_type"] != "RUST_ANYTHING_GATE"]
+            if not hard_fails and run["conversion_status"] == "NOT_VALIDATED":
+                gate = "NEEDS_REVIEW"
+                stage = "VALIDATING"
+            self.db.execute(
+                "UPDATE migration_runs SET gate_status = ?, overall_stage = ?, updated_at = ? WHERE run_id = ?",
+                (gate, stage, utc_now(), run_id),
+            )
+            return
+
+        if len(core) == len(self.REQUIRED_JOBS) and all(j["status"] == "PASS" for j in core):
+            self.db.execute(
+                "UPDATE migration_runs SET gate_status = 'PASS', overall_stage = 'STAGING', updated_at = ? WHERE run_id = ?",
+                (utc_now(), run_id),
+            )
+            self.db.log_audit(actor="gate-aggregator", event_type="GATE_PASSED", app_id=run["app_id"], run_id=run_id)
+
+    def record_artifact(self, run_id: str, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        run = self.db.query_one("SELECT * FROM migration_runs WHERE run_id = ?", (run_id,))
+        if not run:
+            return 404, {"error": "Migration run not found"}
+        now = utc_now()
+        existing = self.db.query_one("SELECT artifact_id FROM artifacts WHERE run_id = ?", (run_id,))
+        if existing:
+            self.db.execute(
+                """UPDATE artifacts
+                   SET registry_uri = ?, image_digest = ?, rust_version = ?, legacy_image_mb = ?,
+                       rust_image_mb = ?, sbom_s3_uri = ?, signed = ?, staging_status = ?
+                   WHERE run_id = ?""",
+                (
+                    body["registry_uri"],
+                    body["image_digest"],
+                    body.get("rust_version"),
+                    body.get("legacy_image_mb"),
+                    body.get("rust_image_mb"),
+                    body.get("sbom_s3_uri"),
+                    1 if body.get("signed", False) else 0,
+                    body.get("staging_status", "VERIFIED"),
+                    run_id,
+                ),
+            )
+        else:
+            self.db.execute(
+                """INSERT INTO artifacts (
+                    artifact_id, run_id, registry_uri, image_digest, rust_version,
+                    legacy_image_mb, rust_image_mb, sbom_s3_uri, signed, staging_status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    str(uuid.uuid4()),
+                    run_id,
+                    body["registry_uri"],
+                    body["image_digest"],
+                    body.get("rust_version"),
+                    body.get("legacy_image_mb"),
+                    body.get("rust_image_mb"),
+                    body.get("sbom_s3_uri"),
+                    1 if body.get("signed", False) else 0,
+                    body.get("staging_status", "VERIFIED"),
+                    now,
+                ),
+            )
+        self.db.log_audit(actor="ci-packager", event_type="ARTIFACT_PUBLISHED", app_id=run["app_id"], run_id=run_id, payload=body)
+        return 200, self.get_run_detail(run_id)
+
+    def record_readiness(self, run_id: str, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        run = self.db.query_one("SELECT * FROM migration_runs WHERE run_id = ?", (run_id,))
+        if not run:
+            return 404, {"error": "Migration run not found"}
+        if run["gate_status"] != "PASS":
+            return 409, {"error": f"Cannot approve readiness when gate_status={run['gate_status']}"}
+
+        decision = body.get("decision", "GO").upper()
+        approver = body.get("approved_by", "release-manager")
+        now = utc_now()
+        self.db.execute(
+            "UPDATE artifacts SET readiness_decision = ?, approved_by = ?, approved_at = ?, staging_status = 'VERIFIED' WHERE run_id = ?",
+            (decision, approver, now, run_id),
+        )
+        new_stage = "ROLLING_OUT" if decision == "GO" else "FAILED"
+        self.db.execute(
+            "UPDATE migration_runs SET overall_stage = ?, updated_at = ? WHERE run_id = ?",
+            (new_stage, now, run_id),
+        )
+        self.db.log_audit(
+            actor=approver,
+            event_type=f"READINESS_{decision}",
+            app_id=run["app_id"],
+            run_id=run_id,
+            payload={"notes": body.get("notes", "")},
+        )
+        return 200, self.get_run_detail(run_id)
+
+    def set_rollout_weight(self, run_id: str, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        run = self.db.query_one("SELECT * FROM migration_runs WHERE run_id = ?", (run_id,))
+        if not run:
+            return 404, {"error": "Migration run not found"}
+
+        rust_weight = int(body.get("rust_weight", 0))
+        if rust_weight < 0 or rust_weight > 100:
+            return 400, {"error": "rust_weight must be between 0 and 100"}
+
+        error_rate = float(body.get("error_rate_pct", 0.0))
+        p95_ms = float(body.get("p95_latency_ms", 8.0))
+        legacy_p95 = float(body.get("legacy_p95_ms", 28.0))
+        parity_diff = float(body.get("parity_diff_pct", 0.0))
+        traffic_plane = body.get("traffic_plane", "TRAEFIK_LOCAL")
+
+        rollback_reason = None
+        if rust_weight > 0 and (
+            error_rate > 1.0 or p95_ms > legacy_p95 * 1.25 or parity_diff > 0.5
+        ):
+            reasons = []
+            if error_rate > 1.0:
+                reasons.append(f"error_rate_pct={error_rate}% > 1.0%")
+            if p95_ms > legacy_p95 * 1.25:
+                reasons.append(f"p95_latency_ms={p95_ms} > 1.25x legacy ({legacy_p95})")
+            if parity_diff > 0.5:
+                reasons.append(f"parity_diff_pct={parity_diff}% > 0.5%")
+            rollback_reason = "AUTO_ROLLBACK: " + "; ".join(reasons)
+            rust_weight = 0
+            status = "ROLLED_BACK"
+            overall_stage = "ROLLED_BACK"
+        elif rust_weight == 0:
+            status = "ROLLED_BACK" if body.get("is_rollback") else "SHADOWING"
+            overall_stage = "ROLLED_BACK" if body.get("is_rollback") else "ROLLING_OUT"
+        elif rust_weight == 100:
+            status = "PROMOTED"
+            overall_stage = "COMPLETED"
+        else:
+            status = "CANARY"
+            overall_stage = "ROLLING_OUT"
+
+        now = utc_now()
+        self.db.execute(
+            """INSERT INTO rollouts (
+                rollout_id, run_id, traffic_plane, legacy_weight, rust_weight, status,
+                error_rate_pct, p95_latency_ms, legacy_p95_ms, parity_diff_pct, rollback_reason, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                str(uuid.uuid4()),
+                run_id,
+                traffic_plane,
+                100 - rust_weight,
+                rust_weight,
+                status,
+                error_rate,
+                p95_ms,
+                legacy_p95,
+                parity_diff,
+                rollback_reason,
+                now,
+            ),
+        )
+        completed_at = now if overall_stage in ("COMPLETED", "ROLLED_BACK") else None
+        self.db.execute(
+            "UPDATE migration_runs SET overall_stage = ?, completed_at = COALESCE(?, completed_at), updated_at = ? WHERE run_id = ?",
+            (overall_stage, completed_at, now, run_id),
+        )
+        self.db.log_audit(
+            actor=body.get("actor", "rollout-controller"),
+            event_type="AUTO_ROLLBACK" if rollback_reason else ("ROLLOUT_PROMOTED" if rust_weight == 100 else "ROLLOUT_WEIGHT_CHANGED"),
+            app_id=run["app_id"],
+            run_id=run_id,
+            payload={"legacy_weight": 100 - rust_weight, "rust_weight": rust_weight, "status": status, "rollback_reason": rollback_reason},
+        )
+        return 200, self.get_run_detail(run_id)
+
+    def pause_rollout(self, run_id: str, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        latest = self.db.query_one(
+            "SELECT * FROM rollouts WHERE run_id = ? ORDER BY updated_at DESC LIMIT 1", (run_id,)
+        )
+        if not latest:
+            return 404, {"error": "No rollout found for run"}
+        self.db.execute("UPDATE rollouts SET status = 'PAUSED', updated_at = ? WHERE rollout_id = ?", (utc_now(), latest["rollout_id"]))
+        self.db.log_audit(actor=body.get("actor", "admin"), event_type="ROLLOUT_PAUSED", run_id=run_id)
+        return 200, self.get_run_detail(run_id)
+
+    def executive_report(self) -> Dict[str, Any]:
+        apps = [normalize_app(a) for a in self.db.query_all("SELECT * FROM applications")]
+        runs = self.db.query_all("SELECT * FROM migration_runs")
+        by_stage: Dict[str, int] = {}
+        by_lang: Dict[str, int] = {}
+        by_freeze: Dict[str, int] = {}
+        remigrations = 0
+
+        for a in apps:
+            by_lang[a["language"]] = by_lang.get(a["language"], 0) + 1
+            by_freeze[a["freeze_state"]] = by_freeze.get(a["freeze_state"], 0) + 1
+            latest = self.db.query_one(
+                "SELECT overall_stage FROM migration_runs WHERE app_id = ? ORDER BY attempt_number DESC LIMIT 1",
+                (a["app_id"],),
+            )
+            stage = latest["overall_stage"] if latest else "INTAKE"
+            by_stage[stage] = by_stage.get(stage, 0) + 1
+
+        for r in runs:
+            if r["attempt_number"] > 1:
+                remigrations += 1
+
+        return {
+            "total_apps": len(apps),
+            "total_runs": len(runs),
+            "remigrations": remigrations,
+            "by_stage": by_stage,
+            "by_language": by_lang,
+            "by_freeze_state": by_freeze,
+            "gate_counts": {
+                "PASS": sum(1 for r in runs if r["gate_status"] == "PASS"),
+                "FAIL": sum(1 for r in runs if r["gate_status"] == "FAIL"),
+                "NEEDS_REVIEW": sum(1 for r in runs if r["gate_status"] == "NEEDS_REVIEW"),
+                "PENDING": sum(1 for r in runs if r["gate_status"] == "PENDING"),
+            },
+            "recent_audit_events": self.db.query_all("SELECT * FROM audit_events ORDER BY event_id DESC LIMIT 30"),
+        }
+
+    def evidence_bundle(self, run_id: str) -> Tuple[int, Dict[str, Any]]:
+        run = self.get_run_detail(run_id)
+        if not run:
+            return 404, {"error": "Migration run not found"}
+        app = normalize_app(self.db.query_one("SELECT * FROM applications WHERE app_id = ?", (run["app_id"],)))
+        audits = self.db.query_all("SELECT * FROM audit_events WHERE run_id = ? ORDER BY event_id ASC", (run_id,))
+        bundle = {
+            "schema_version": "1.0",
+            "generated_at": utc_now(),
+            "application": app,
+            "migration_run": run,
+            "audit_events": audits,
+        }
+        s3_uri = self.store.put_object(
+            f"artifacts/{app['app_id']}/{run_id}/release-evidence.json",
+            json.dumps(bundle, indent=2).encode("utf-8"),
+        )
+        bundle["s3_evidence_uri"] = s3_uri
+        return 200, bundle
+
+
+# ---------------------------------------------------------------------------
+# HTTP Server Wiring
+# ---------------------------------------------------------------------------
+def make_handler(app: PipelineApp):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            if os.environ.get("QUIET_LOGS") != "1":
+                super().log_message(fmt, *args)
+
+        def _send_json(self, code: int, payload: Any) -> None:
+            raw = json.dumps(payload, indent=2).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> Dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0:
+                return {}
+            return json.loads(self.rfile.read(length).decode("utf-8"))
+
+        def _serve_static(self, rel_path: str) -> None:
+            if not rel_path or rel_path == "/":
+                rel_path = "index.html"
+            target = (app.ui_dir / rel_path.lstrip("/")).resolve()
+            if not str(target).startswith(str(app.ui_dir.resolve())) or not target.is_file():
+                self._send_json(404, {"error": "Static file not found"})
+                return
+            mime, _ = mimetypes.guess_type(str(target))
+            data = target.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", mime or "application/octet-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+
+            if path == "/health":
+                self._send_json(200, {"status": "ok", "service": "intake-api"})
+                return
+            if path == "/" or path == "/admin" or path == "/admin/":
+                self._serve_static("index.html")
+                return
+            if path.startswith("/admin/"):
+                self._serve_static(path[len("/admin/"):])
+                return
+
+            if path == "/api/v1/apps":
+                self._send_json(200, {"apps": app.list_apps(qs)})
+                return
+            m = re.fullmatch(r"/api/v1/apps/([^/]+)", path)
+            if m:
+                res = app.get_app_detail(m.group(1))
+                self._send_json(200 if res else 404, res or {"error": "Not found"})
+                return
+            m = re.fullmatch(r"/api/v1/runs/([^/]+)", path)
+            if m:
+                res = app.get_run_detail(m.group(1))
+                self._send_json(200 if res else 404, res or {"error": "Not found"})
+                return
+            m = re.fullmatch(r"/api/v1/runs/([^/]+)/jobs", path)
+            if m:
+                res = app.get_run_detail(m.group(1))
+                self._send_json(200 if res else 404, {"jobs": res["jobs"]} if res else {"error": "Not found"})
+                return
+            m = re.fullmatch(r"/api/v1/runs/([^/]+)/rollout", path)
+            if m:
+                res = app.get_run_detail(m.group(1))
+                self._send_json(
+                    200 if res else 404,
+                    {"rollout": res["rollout"], "history": res["rollout_history"]} if res else {"error": "Not found"},
+                )
+                return
+            m = re.fullmatch(r"/api/v1/runs/([^/]+)/evidence-bundle", path)
+            if m:
+                code, res = app.evidence_bundle(m.group(1))
+                self._send_json(code, res)
+                return
+            if path == "/api/v1/reports/executive":
+                self._send_json(200, app.executive_report())
+                return
+            if path == "/api/v1/audit":
+                self._send_json(
+                    200,
+                    {"events": app.db.query_all("SELECT * FROM audit_events ORDER BY event_id DESC LIMIT 100")},
+                )
+                return
+
+            self._send_json(404, {"error": f"Unknown route: {path}"})
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            body = self._read_json()
+
+            if path == "/api/v1/apps":
+                code, res = app.onboard_app(body)
+                self._send_json(code, res)
+                return
+            m = re.fullmatch(r"/api/v1/apps/([^/]+)/freeze-check", path)
+            if m:
+                code, res = app.run_freeze_check(m.group(1), body)
+                self._send_json(code, res)
+                return
+            m = re.fullmatch(r"/api/v1/apps/([^/]+)/freeze-override", path)
+            if m:
+                code, res = app.override_freeze(m.group(1), body)
+                self._send_json(code, res)
+                return
+            m = re.fullmatch(r"/api/v1/apps/([^/]+)/runs", path)
+            if m:
+                code, res = app.start_run(m.group(1), body)
+                self._send_json(code, res)
+                return
+            m = re.fullmatch(r"/api/v1/runs/([^/]+)/jobs/([^/]+)/report", path)
+            if m:
+                code, res = app.report_job(m.group(1), m.group(2), body)
+                self._send_json(code, res)
+                return
+            m = re.fullmatch(r"/api/v1/runs/([^/]+)/artifact", path)
+            if m:
+                code, res = app.record_artifact(m.group(1), body)
+                self._send_json(code, res)
+                return
+            m = re.fullmatch(r"/api/v1/runs/([^/]+)/readiness", path)
+            if m:
+                code, res = app.record_readiness(m.group(1), body)
+                self._send_json(code, res)
+                return
+            m = re.fullmatch(r"/api/v1/runs/([^/]+)/rollout/weight", path)
+            if m:
+                code, res = app.set_rollout_weight(m.group(1), body)
+                self._send_json(code, res)
+                return
+            m = re.fullmatch(r"/api/v1/runs/([^/]+)/rollout/pause", path)
+            if m:
+                code, res = app.pause_rollout(m.group(1), body)
+                self._send_json(code, res)
+                return
+
+            self._send_json(404, {"error": f"Unknown route: {path}"})
+
+    return Handler
+
+
+def main() -> None:
+    port = int(os.environ.get("PORT", "8080"))
+    repo_root = Path(__file__).resolve().parents[2]
+    db_path = os.environ.get("SQLITE_PATH", str(repo_root / "tmp" / "rustify.db"))
+    storage_root = os.environ.get("STORAGE_ROOT", str(repo_root / "tmp" / "s3"))
+    bucket = os.environ.get("S3_BUCKET", "rustification-landing")
+    ui_dir = os.environ.get("ADMIN_UI_DIR", str(repo_root / "services" / "admin-ui"))
+
+    app = PipelineApp(db_path=db_path, storage_root=storage_root, bucket=bucket, ui_dir=ui_dir)
+    server = ThreadingHTTPServer(("0.0.0.0", port), make_handler(app))
+    print(f"intake-api listening on http://0.0.0.0:{port}  (Admin UI: http://localhost:{port}/admin)")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
