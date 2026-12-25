@@ -253,6 +253,23 @@
     </div>
   </div>
 
+  <!-- Modal: MinIO / S3 Report Viewer -->
+  <div class="modal-backdrop" id="reportModal" hidden>
+    <div class="modal" style="max-width:860px">
+      <div class="modal-header">
+        <div>
+          <h3 id="reportModalTitle">Validation Report</h3>
+          <div id="reportModalMeta" class="hint mono"></div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <button class="btn btn-secondary" id="downloadReportBtn">Download</button>
+          <button class="btn-icon" id="closeReportModalBtn">×</button>
+        </div>
+      </div>
+      <pre id="reportModalContent" class="logs-console" style="margin:0;white-space:pre-wrap;max-height:520px"></pre>
+    </div>
+  </div>
+
   <script src="/admin/app.js"></script>
 </body>
 </html>

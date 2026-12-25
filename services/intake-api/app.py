@@ -176,6 +176,15 @@ class ObjectStore:
             if p.is_file() and str(p.relative_to(root)).startswith(prefix.lstrip("/"))
         ]
 
+    def get_object_bytes(self, key: str) -> bytes:
+        key = key.lstrip("/")
+        if ".." in Path(key).parts:
+            raise ValueError("Invalid object key")
+        target = (self.local_root / self.bucket / key).resolve()
+        if not str(target).startswith(str((self.local_root / self.bucket).resolve())) or not target.is_file():
+            raise FileNotFoundError(f"Object not found: {key}")
+        return target.read_bytes()
+
     def get_object_path(self, s3_uri: str) -> Path:
         prefix = f"s3://{self.bucket}/"
         if not s3_uri.startswith(prefix):
@@ -220,6 +229,16 @@ class MinIOObjectStore:
     def list_objects(self, prefix: str = "") -> List[str]:
         resp = self.client.list_objects_v2(Bucket=self.bucket, Prefix=prefix.lstrip("/"), MaxKeys=500)
         return [o["Key"] for o in resp.get("Contents", [])]
+
+    def get_object_bytes(self, key: str) -> bytes:
+        key = key.lstrip("/")
+        if ".." in Path(key).parts:
+            raise ValueError("Invalid object key")
+        try:
+            resp = self.client.get_object(Bucket=self.bucket, Key=key)
+            return resp["Body"].read()
+        except ClientError as exc:
+            raise FileNotFoundError(f"Object not found in MinIO: {key}") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -714,6 +733,36 @@ class PipelineApp:
         self.ui_dir = Path(ui_dir)
         self.local_provider = LocalMockRepoProvider(os.getcwd())
         self.github_provider = GitHubRepoProvider()
+
+    def read_storage_object(self, uri: str) -> Tuple[int, Dict[str, Any]]:
+        prefix = f"s3://{self.store.bucket}/"
+        if not uri or not uri.startswith(prefix):
+            return 400, {"error": f"URI must start with {prefix}"}
+        key = uri[len(prefix):]
+        try:
+            raw = self.store.get_object_bytes(key)
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
+        except FileNotFoundError as exc:
+            return 404, {"error": str(exc)}
+        text = raw.decode("utf-8", errors="replace")
+        content_type = "text/plain"
+        if key.endswith(".json"):
+            content_type = "application/json"
+            try:
+                text = json.dumps(json.loads(text), indent=2)
+            except json.JSONDecodeError:
+                pass
+        elif key.endswith(".md"):
+            content_type = "text/markdown"
+        return 200, {
+            "uri": uri,
+            "key": key,
+            "backend": self.store.backend_name,
+            "content_type": content_type,
+            "size_bytes": len(raw),
+            "content": text,
+        }
 
     def system_status(self) -> Dict[str, Any]:
         s3_objects = 0
@@ -1653,6 +1702,10 @@ def make_handler(app: PipelineApp):
                 return
             if path == "/api/v1/system/status":
                 self._send_json(200, app.system_status())
+                return
+            if path == "/api/v1/storage/object":
+                code, res = app.read_storage_object(qs.get("uri", ""))
+                self._send_json(code, res)
                 return
 
             self._send_json(404, {"error": f"Unknown route: {path}"})

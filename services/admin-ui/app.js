@@ -249,7 +249,7 @@ function renderJobCard(j) {
         <div class="job-metric"><div class="mk">${esc(k)}</div><div class="mv">${esc(typeof v === 'object' ? JSON.stringify(v) : v)}</div></div>
       `).join('') : '<div class="hint">Waiting for job report…</div>'}
     </div>
-    ${j.report_s3_uri ? `<div class="mono" style="color:#64748b;margin-top:6px;word-break:break-all">${esc(j.report_s3_uri)}</div>` : ''}
+    ${j.report_s3_uri ? `<div style="margin-top:8px"><button class="crumb-link mono" style="text-align:left;word-break:break-all" onclick="openReport('${esc(j.report_s3_uri)}')">${esc(j.report_s3_uri)} ↗</button></div>` : ''}
   </div>`;
 }
 
@@ -290,6 +290,7 @@ function renderRunDetail() {
       <span><strong>Signed:</strong> ${badge(art.signed)}</span>
       <span><strong>Staging:</strong> ${badge(art.staging_status)}</span>
       <span><strong>Readiness:</strong> ${badge(art.readiness_decision)}</span>
+      ${art.sbom_s3_uri ? `<span><strong>SBOM:</strong> <button class="crumb-link mono" onclick="openReport('${esc(art.sbom_s3_uri)}')">View in MinIO ↗</button></span>` : ''}
     </div>
     ${barHtml('Legacy Image (MB — with runtime)', art.legacy_image_mb || 0, Math.max(art.legacy_image_mb || 1, 250), '#64748b')}
     ${barHtml('Rust Image (MB — static binary, no runtime)', art.rust_image_mb || 0, Math.max(art.legacy_image_mb || 1, 250), '#059669')}
@@ -428,6 +429,27 @@ window.toggleFlag = async (flagKey, enabled) => {
   await api(`/api/v1/flags/${flagKey}`, { method: 'POST', body: JSON.stringify({ enabled, actor: 'admin-ui' }) });
   await loadGovernance();
 };
+let lastReportObj = null;
+window.openReport = async (uri) => {
+  const modal = document.getElementById('reportModal');
+  const title = document.getElementById('reportModalTitle');
+  const meta = document.getElementById('reportModalMeta');
+  const content = document.getElementById('reportModalContent');
+  modal.hidden = false;
+  title.textContent = uri.split('/').pop() || 'Validation Report';
+  meta.textContent = `Loading from MinIO: ${uri}`;
+  content.textContent = 'Fetching object…';
+  lastReportObj = null;
+  try {
+    const obj = await api(`/api/v1/storage/object?uri=${encodeURIComponent(uri)}`);
+    lastReportObj = obj;
+    meta.textContent = `${obj.backend} • ${obj.content_type} • ${obj.size_bytes} bytes • ${obj.uri}`;
+    content.textContent = obj.content;
+  } catch (err) {
+    meta.textContent = uri;
+    content.textContent = `Could not load report: ${err.message}`;
+  }
+};
 window.exportRunEvidence = async (runId) => {
   const bundle = await api(`/api/v1/runs/${runId}/evidence-bundle`);
   const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
@@ -504,6 +526,20 @@ const closeModal = () => { modal.hidden = true; modalErr.hidden = true; };
 document.getElementById('openNewRepoBtn').addEventListener('click', () => { modal.hidden = false; });
 document.getElementById('closeModalBtn').addEventListener('click', closeModal);
 document.getElementById('cancelModalBtn').addEventListener('click', closeModal);
+document.getElementById('closeReportModalBtn').addEventListener('click', () => {
+  document.getElementById('reportModal').hidden = true;
+});
+document.getElementById('reportModal').addEventListener('click', (ev) => {
+  if (ev.target.id === 'reportModal') ev.target.hidden = true;
+});
+document.getElementById('downloadReportBtn').addEventListener('click', () => {
+  if (!lastReportObj) return;
+  const blob = new Blob([lastReportObj.content], { type: lastReportObj.content_type });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = lastReportObj.key.split('/').pop() || 'report.txt';
+  a.click();
+});
 
 document.getElementById('newRepoForm').addEventListener('submit', async (ev) => {
   ev.preventDefault();
