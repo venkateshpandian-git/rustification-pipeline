@@ -46,6 +46,7 @@ CREATE TABLE freeze_checks (
 -- 3. Full Migration Runs (1..N attempts per application)
 CREATE TABLE migration_runs (
     run_id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    run_code            TEXT UNIQUE,                   -- human-readable DB ID, e.g. 'RUN-0001'
     app_id              TEXT NOT NULL REFERENCES applications(app_id) ON DELETE CASCADE,
     attempt_number      INTEGER NOT NULL,
     trigger_reason      TEXT NOT NULL CHECK (trigger_reason IN ('INITIAL', 'ZERO_DAY_PATCH', 'UPSTREAM_CHANGE', 'RETRY')),

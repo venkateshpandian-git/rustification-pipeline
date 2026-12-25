@@ -74,11 +74,12 @@ function renderBreadcrumbs() {
     bar.innerHTML = `<button class="crumb-link" onclick="goDashboard()">Dashboard</button>
       <span class="crumb-sep">/</span><span>${esc(state.selectedApp.name)}</span>`;
   } else if (state.currentView === 'run' && state.selectedApp && state.selectedRun) {
+    const label = state.selectedRun.run_code || state.selectedRun.run_id.slice(0, 8);
     bar.hidden = false;
     bar.innerHTML = `<button class="crumb-link" onclick="goDashboard()">Dashboard</button>
       <span class="crumb-sep">/</span>
       <button class="crumb-link" onclick="openRepo('${esc(state.selectedApp.app_id)}')">${esc(state.selectedApp.name)}</button>
-      <span class="crumb-sep">/</span><span>Attempt #${state.selectedRun.attempt_number} (${esc(state.selectedRun.source_tag)})</span>`;
+      <span class="crumb-sep">/</span><span class="mono">${esc(label)}</span><span>(${esc(state.selectedRun.source_tag)})</span>`;
   } else {
     bar.hidden = true;
     bar.innerHTML = '';
@@ -149,7 +150,7 @@ function renderReposTable() {
       <td>${badge(a.language)}<div class="hint">${esc(a.framework || a.runtime_version || '—')}</div></td>
       <td>${esc(a.owner_team)}<div class="hint">${esc(a.wave)}</div></td>
       <td>${badge(a.freeze_state)}<div class="hint">read-only: ${a.is_read_only ? 'yes' : 'no'}</div></td>
-      <td>${lr ? `<span class="mono">${esc(lr.source_tag)}</span><div class="hint">Attempt #${lr.attempt_number}</div>` : '<span class="hint">No runs</span>'}</td>
+      <td>${lr ? `<strong class="mono">${esc(lr.run_code || lr.run_id.slice(0, 8))}</strong><div class="hint mono">${esc(lr.source_tag)}</div>` : '<span class="hint">No runs</span>'}</td>
       <td>${lr ? badge(lr.overall_stage) : badge('INTAKE')}</td>
       <td class="hint">${fmtDate(lr?.updated_at || a.updated_at)}</td>
     </tr>`;
@@ -216,7 +217,7 @@ function renderRepoDetail() {
   const runs = a.runs || [];
   document.querySelector('#repoRunsTable tbody').innerHTML = runs.length ? runs.map(r => `
     <tr onclick="openRun('${esc(r.run_id)}')">
-      <td><strong>#${r.attempt_number}</strong></td>
+      <td><strong class="mono">${esc(r.run_code || r.run_id.slice(0, 8))}</strong><div class="hint mono">${esc(r.run_id.slice(0, 8))}</div></td>
       <td class="mono">${esc(r.source_tag)} → ${esc(r.target_tag || '—')}</td>
       <td>${badge(r.trigger_reason)}</td>
       <td>${badge(r.conversion_status)}</td>
@@ -255,13 +256,16 @@ function renderJobCard(j) {
 function renderRunDetail() {
   const r = state.selectedRun;
   const stageIdx = STAGES.indexOf(r.overall_stage);
+  const runLabel = r.run_code || r.run_id.slice(0, 8);
+  const hasQueued = (r.jobs || []).some(j => j.status === 'QUEUED' || j.status === 'RUNNING');
   document.getElementById('runHeaderCard').innerHTML = `
     <div class="header-flex">
       <div>
-        <h2>Attempt #${r.attempt_number} — <span class="mono">${esc(r.source_tag)} → ${esc(r.target_tag || '—')}</span></h2>
-        <div class="subtitle">Commit SHA: <span class="mono">${esc(r.source_commit_sha)}</span> • Trigger: ${esc(r.trigger_reason)} • Mode: ${esc(r.conversion_mode)}</div>
+        <h2><span class="mono">${esc(runLabel)}</span> — <span class="mono">${esc(r.source_tag)} → ${esc(r.target_tag || '—')}</span></h2>
+        <div class="subtitle">DB ID: <span class="mono">${esc(r.run_id)}</span> • SHA: <span class="mono">${esc(r.source_commit_sha)}</span> • Trigger: ${esc(r.trigger_reason)} • Mode: ${esc(r.conversion_mode)}</div>
       </div>
       <div class="header-actions">
+        ${hasQueued ? `<button class="btn btn-primary" onclick="executeQueuedRun('${esc(r.run_id)}')">▶ Run Pipeline Now</button>` : ''}
         ${badge(r.conversion_status)} ${badge(r.gate_status)} ${badge(r.overall_stage)}
         <button class="btn btn-secondary" onclick="exportRunEvidence('${esc(r.run_id)}')">Export Evidence</button>
       </div>
@@ -415,6 +419,10 @@ window.probeTraffic = async (runId) => {
       <span><strong>Live Traefik:</strong> <span class="mono">${esc(JSON.stringify(res.live_weights))}</span></span>
     </div>`;
   }
+};
+window.executeQueuedRun = async (runId) => {
+  state.selectedRun = await api(`/api/v1/runs/${runId}/execute`, { method: 'POST', body: '{}' });
+  renderRunDetail();
 };
 window.toggleFlag = async (flagKey, enabled) => {
   await api(`/api/v1/flags/${flagKey}`, { method: 'POST', body: JSON.stringify({ enabled, actor: 'admin-ui' }) });
