@@ -102,16 +102,17 @@ class EndToEndPipelineTest(unittest.TestCase):
     def test_full_pipeline_lifecycle_and_negative_security_gate(self) -> None:
         p = self.pipeline
 
-        # 1. Admin UI static assets exist and contain all 6 views
+        # 1. Admin UI static assets exist and contain redesigned drill-down views
         html = (REPO_ROOT / "services/admin-ui/index.html").read_text(encoding="utf-8")
-        for view_id in ("view-executive", "view-intake", "view-runs", "view-staging", "view-rollout", "view-audit"):
+        for view_id in ("view-dashboard", "view-repo", "view-run", "view-governance", "runpanel-build", "runpanel-runtime", "runpanel-canary", "govpanel-audit", "govpanel-flags", "govpanel-logs"):
             self.assertIn(view_id, html)
 
         # 2. Onboard UNFROZEN app -> start run MUST be blocked (409)
-        code, _ = p.onboard_app({
+        code, created_app = p.onboard_app({
             "app_id": "payments-quote-svc",
             "name": "Payments Quote Service",
             "repo_url": f"file://{REPO_ROOT / 'samples/legacy-app'}",
+            "description": "Calculates tiered checkout discounts for payment flows.",
             "owner_team": "Payments",
             "wave": "wave-1",
             "language": "JAVA",
@@ -122,6 +123,8 @@ class EndToEndPipelineTest(unittest.TestCase):
             "is_read_only": False,
         })
         self.assertEqual(code, 201)
+        self.assertIn(".java", created_app["file_counts_json"])
+        self.assertGreater(created_app["repo_size_kb"], 0)
         code, err = p.start_run("payments-quote-svc", {"source_tag": "v1.2.0-freeze"})
         self.assertEqual(code, 409)
         self.assertIn("Code freeze", err["error"])
@@ -284,6 +287,15 @@ class EndToEndPipelineTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertTrue(len(bundle["audit_events"]) >= 8)
         self.assertIn("s3_evidence_uri", bundle)
+
+        # 13. Feature flags & structured logs
+        flags = p.list_flags()
+        self.assertGreaterEqual(len(flags), 5)
+        code, updated_flag = p.set_flag("ENABLE_LEAN_PROOFS", {"enabled": True, "actor": "test"})
+        self.assertEqual(code, 200)
+        self.assertTrue(updated_flag["enabled"])
+        err_logs = p.list_logs({"level": "ERROR"})
+        self.assertGreaterEqual(len(err_logs), 1)
 
 
 if __name__ == "__main__":

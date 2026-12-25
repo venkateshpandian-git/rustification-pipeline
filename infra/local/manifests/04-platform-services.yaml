@@ -238,6 +238,20 @@ spec:
                 name: intake-api
                 port:
                   number: 8080
+          - path: /api/v1/flags
+            pathType: Prefix
+            backend:
+              service:
+                name: intake-api
+                port:
+                  number: 8080
+          - path: /api/v1/logs
+            pathType: Prefix
+            backend:
+              service:
+                name: intake-api
+                port:
+                  number: 8080
           - path: /
             pathType: Exact
             backend:

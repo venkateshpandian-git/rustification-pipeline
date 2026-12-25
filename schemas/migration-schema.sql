@@ -16,6 +16,9 @@ CREATE TABLE applications (
     runtime_version     TEXT,                          -- e.g. 'JDK 17', '.NET 8.0'
     loc                 INTEGER,
     dependency_count    INTEGER,
+    description         TEXT,                          -- high-level service description
+    repo_size_kb        NUMERIC(12, 2),                -- repository size on disk
+    file_counts_json    JSONB NOT NULL DEFAULT '{}'::jsonb, -- e.g. {".java": 12, ".xml": 3, ".yml": 2}
     is_reachable        BOOLEAN NOT NULL DEFAULT FALSE,
     freeze_state        TEXT NOT NULL DEFAULT 'UNFROZEN'
                         CHECK (freeze_state IN ('UNFROZEN', 'FROZEN', 'EXCEPTION_ONLY', 'DRIFT_DETECTED')),
@@ -133,6 +136,16 @@ CREATE TABLE audit_events (
     event_type          TEXT NOT NULL,                 -- e.g. 'FREEZE_VERIFIED', 'RUN_STARTED', 'GATE_PASSED', 'ROLLOUT_WEIGHT_CHANGED', 'AUTO_ROLLBACK'
     payload_json        JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 8. Platform Feature Flags (toggled via Admin Panel -> Audit, Flags & Logs)
+CREATE TABLE feature_flags (
+    flag_key            TEXT PRIMARY KEY,
+    label               TEXT NOT NULL,
+    description         TEXT,
+    enabled             BOOLEAN NOT NULL DEFAULT FALSE,
+    updated_by          TEXT NOT NULL DEFAULT 'system',
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE INDEX idx_migration_runs_app ON migration_runs(app_id, attempt_number DESC);

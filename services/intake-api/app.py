@@ -144,6 +144,9 @@ CREATE TABLE IF NOT EXISTS applications (
     runtime_version TEXT,
     loc INTEGER,
     dependency_count INTEGER,
+    description TEXT,
+    repo_size_kb REAL,
+    file_counts_json TEXT NOT NULL DEFAULT '{}',
     is_reachable INTEGER NOT NULL DEFAULT 0,
     freeze_state TEXT NOT NULL DEFAULT 'UNFROZEN',
     is_read_only INTEGER NOT NULL DEFAULT 0,
@@ -240,7 +243,24 @@ CREATE TABLE IF NOT EXISTS audit_events (
     payload_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS feature_flags (
+    flag_key TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    description TEXT,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    updated_by TEXT NOT NULL DEFAULT 'system',
+    updated_at TEXT NOT NULL
+);
 """
+
+DEFAULT_FEATURE_FLAGS = [
+    ("ENABLE_ALLIUM_VALIDATION", "Allium Behavioral Spec Gate", "Run Allium lifecycle and invariant checks (4a) on every migration.", 1),
+    ("ENABLE_LEAN_PROOFS", "Lean 4 Formal Proofs", "Require Lean 4 theorem proving for critical-tier pure logic modules.", 0),
+    ("REQUIRE_ZERO_UNSAFE", "Forbid Unsafe Rust", "Hard-fail security gate (4c) if any unsafe block or missing forbid attribute is found.", 1),
+    ("ENABLE_TRAFFIC_SHADOWING", "Pre-Canary Traffic Shadowing", "Mirror live read traffic at 0% user impact before enabling 1% canary.", 1),
+    ("ENABLE_AUTO_ROLLBACK", "Automated SLO Rollback", "Automatically revert canary weight to 0% Rust if 5xx > 1% or p95 > 1.25x legacy.", 1),
+    ("ENABLE_AGENT_MODE", "rust-anything Agent Mode", "Allow triggering live AI agent conversions instead of fixture mode.", 0),
+]
 
 
 class Database:
@@ -252,6 +272,23 @@ class Database:
         self.conn.row_factory = sqlite3.Row
         with self._lock:
             self.conn.executescript(SQLITE_DDL)
+            # Safe additive migrations for existing DB files
+            existing_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(applications)").fetchall()}
+            for col_sql in (
+                "ALTER TABLE applications ADD COLUMN description TEXT",
+                "ALTER TABLE applications ADD COLUMN repo_size_kb REAL",
+                "ALTER TABLE applications ADD COLUMN file_counts_json TEXT NOT NULL DEFAULT '{}'",
+            ):
+                col_name = col_sql.split("ADD COLUMN ")[1].split()[0]
+                if col_name not in existing_cols:
+                    self.conn.execute(col_sql)
+            now = utc_now()
+            for fk, label, desc, enabled in DEFAULT_FEATURE_FLAGS:
+                self.conn.execute(
+                    """INSERT OR IGNORE INTO feature_flags (flag_key, label, description, enabled, updated_by, updated_at)
+                       VALUES (?, ?, ?, ?, 'system', ?)""",
+                    (fk, label, desc, enabled, now),
+                )
             self.conn.commit()
 
     def execute(self, sql: str, params: Tuple[Any, ...] = ()) -> None:
@@ -287,7 +324,31 @@ def normalize_app(row: Dict[str, Any]) -> Dict[str, Any]:
     out = dict(row)
     out["is_reachable"] = bool(out.get("is_reachable"))
     out["is_read_only"] = bool(out.get("is_read_only"))
+    fc = out.get("file_counts_json")
+    if isinstance(fc, str):
+        try:
+            out["file_counts_json"] = json.loads(fc)
+        except json.JSONDecodeError:
+            out["file_counts_json"] = {}
+    elif fc is None:
+        out["file_counts_json"] = {}
     return out
+
+
+def scan_local_repo_stats(repo_url: str) -> Tuple[Optional[float], Dict[str, int]]:
+    if not repo_url.startswith("file://"):
+        return None, {}
+    src_dir = Path(repo_url[7:])
+    if not src_dir.is_dir():
+        return None, {}
+    total_bytes = 0
+    counts: Dict[str, int] = {}
+    for p in src_dir.rglob("*"):
+        if p.is_file() and ".git" not in p.parts and "target" not in p.parts:
+            total_bytes += p.stat().st_size
+            ext = p.suffix.lower() or p.name
+            counts[ext] = counts.get(ext, 0) + 1
+    return round(total_bytes / 1024.0, 2), dict(sorted(counts.items(), key=lambda kv: -kv[1]))
 
 
 def normalize_job(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -332,6 +393,9 @@ class PipelineApp:
         freeze_state = "FROZEN" if is_ro else "UNFROZEN"
         reachable, err = self.local_provider.check_reachability(body["repo_url"])
         latest_sha = body.get("latest_remote_sha") or hashlib.sha1(f"{app_id}:{now}".encode()).hexdigest()[:12]
+        scanned_kb, scanned_counts = scan_local_repo_stats(body["repo_url"])
+        repo_size_kb = body.get("repo_size_kb") if body.get("repo_size_kb") is not None else scanned_kb
+        file_counts = body.get("file_counts_json") if isinstance(body.get("file_counts_json"), dict) else scanned_counts
 
         existing = self.db.query_one("SELECT app_id FROM applications WHERE app_id = ?", (app_id,))
         if existing:
@@ -340,10 +404,11 @@ class PipelineApp:
         self.db.execute(
             """INSERT INTO applications (
                 app_id, name, repo_url, provider_type, owner_team, wave, language,
-                framework, runtime_version, loc, dependency_count, is_reachable,
+                framework, runtime_version, loc, dependency_count, description,
+                repo_size_kb, file_counts_json, is_reachable,
                 freeze_state, is_read_only, latest_remote_sha, last_checked_at,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 app_id,
                 body["name"],
@@ -356,6 +421,9 @@ class PipelineApp:
                 body.get("runtime_version"),
                 body.get("loc"),
                 body.get("dependency_count"),
+                body.get("description") or "",
+                repo_size_kb,
+                json.dumps(file_counts),
                 1 if reachable else 0,
                 freeze_state,
                 is_ro,
@@ -881,6 +949,58 @@ class PipelineApp:
         self.db.log_audit(actor=body.get("actor", "admin"), event_type="ROLLOUT_PAUSED", run_id=run_id)
         return 200, self.get_run_detail(run_id)
 
+    def list_flags(self) -> List[Dict[str, Any]]:
+        rows = self.db.query_all("SELECT * FROM feature_flags ORDER BY flag_key")
+        for r in rows:
+            r["enabled"] = bool(r["enabled"])
+        return rows
+
+    def set_flag(self, flag_key: str, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        row = self.db.query_one("SELECT * FROM feature_flags WHERE flag_key = ?", (flag_key,))
+        if not row:
+            return 404, {"error": f"Feature flag '{flag_key}' not found"}
+        enabled = 1 if body.get("enabled") else 0
+        actor = body.get("actor", "admin-ui")
+        now = utc_now()
+        self.db.execute(
+            "UPDATE feature_flags SET enabled = ?, updated_by = ?, updated_at = ? WHERE flag_key = ?",
+            (enabled, actor, now, flag_key),
+        )
+        self.db.log_audit(
+            actor=actor,
+            event_type="FEATURE_FLAG_UPDATED",
+            payload={"flag_key": flag_key, "enabled": bool(enabled)},
+        )
+        updated = self.db.query_one("SELECT * FROM feature_flags WHERE flag_key = ?", (flag_key,))
+        updated["enabled"] = bool(updated["enabled"])
+        return 200, updated
+
+    def list_logs(self, filters: Dict[str, str]) -> List[Dict[str, Any]]:
+        events = self.db.query_all("SELECT * FROM audit_events ORDER BY event_id DESC LIMIT 150")
+        logs = []
+        for ev in events:
+            et = ev["event_type"]
+            if "FAIL" in et or "ROLLBACK" in et or "NO_GO" in et or "ERROR" in et:
+                level = "ERROR"
+            elif "DRIFT" in et or "REVIEW" in et or "PAUSE" in et or "FLAG" in et:
+                level = "WARN"
+            else:
+                level = "INFO"
+            if filters.get("level") and level != filters["level"].upper():
+                continue
+            if filters.get("app_id") and ev.get("app_id") != filters["app_id"]:
+                continue
+            logs.append({
+                "ts": ev["created_at"],
+                "level": level,
+                "service": ev["actor"],
+                "event_type": et,
+                "app_id": ev.get("app_id"),
+                "run_id": ev.get("run_id"),
+                "message": f"{et} | app={ev.get('app_id') or '-'} run={(ev.get('run_id') or '-')[:8]} | {ev['payload_json']}",
+            })
+        return logs
+
     def executive_report(self) -> Dict[str, Any]:
         apps = [normalize_app(a) for a in self.db.query_all("SELECT * FROM applications")]
         runs = self.db.query_all("SELECT * FROM migration_runs")
@@ -1041,6 +1161,12 @@ def make_handler(app: PipelineApp):
                     {"events": app.db.query_all("SELECT * FROM audit_events ORDER BY event_id DESC LIMIT 100")},
                 )
                 return
+            if path == "/api/v1/flags":
+                self._send_json(200, {"flags": app.list_flags()})
+                return
+            if path == "/api/v1/logs":
+                self._send_json(200, {"logs": app.list_logs(qs)})
+                return
 
             self._send_json(404, {"error": f"Unknown route: {path}"})
 
@@ -1091,6 +1217,11 @@ def make_handler(app: PipelineApp):
             m = re.fullmatch(r"/api/v1/runs/([^/]+)/rollout/pause", path)
             if m:
                 code, res = app.pause_rollout(m.group(1), body)
+                self._send_json(code, res)
+                return
+            m = re.fullmatch(r"/api/v1/flags/([^/]+)", path)
+            if m:
+                code, res = app.set_flag(m.group(1), body)
                 self._send_json(code, res)
                 return
 
