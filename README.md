@@ -4,6 +4,12 @@ Documentation, implementation plan, technical specifications, schemas, and archi
 
 ---
 
+## End-to-End Walkthrough Video
+
+- **Annotated Screen Recording (`1440×900`, H.264 MP4, `52s`):** [docs/demo/admin-walkthrough.mp4](docs/demo/admin-walkthrough.mp4) · [Chapter Guide](docs/demo/README.md)
+
+---
+
 ## Architecture Diagrams (White Background)
 
 | Environment | Vector (SVG) | Preview (PNG) | Notes |
