@@ -1,5 +1,6 @@
 FROM python:3.12-slim
 WORKDIR /app
+RUN pip install --no-cache-dir psycopg2-binary==2.9.10 boto3==1.36.26
 COPY services/intake-api/app.py /app/app.py
 COPY services/admin-ui /app/admin-ui
 ENV ADMIN_UI_DIR=/app/admin-ui

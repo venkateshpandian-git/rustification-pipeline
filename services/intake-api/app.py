@@ -16,18 +16,62 @@ import mimetypes
 import os
 import re
 import sqlite3
+import ssl
 import tarfile
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
+from decimal import Decimal
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
+
+try:
+    import psycopg2
+    import psycopg2.extras
+    HAS_PSYCOPG2 = True
+except ImportError:
+    HAS_PSYCOPG2 = False
+
+try:
+    import boto3
+    from botocore.exceptions import ClientError
+    HAS_BOTO3 = True
+except ImportError:
+    HAS_BOTO3 = False
+
+
+def _json_default(obj: Any) -> Any:
+    if isinstance(obj, datetime):
+        return obj.isoformat()
+    if isinstance(obj, Decimal):
+        return float(obj)
+    if isinstance(obj, uuid.UUID):
+        return str(obj)
+    return str(obj)
+
+
+def _pg_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in row.items():
+        if isinstance(v, datetime):
+            out[k] = v.isoformat()
+        elif isinstance(v, Decimal):
+            out[k] = float(v)
+        elif isinstance(v, uuid.UUID):
+            out[k] = str(v)
+        elif isinstance(v, dict) and k in ("summary_json", "file_counts_json", "payload_json"):
+            out[k] = v
+        else:
+            out[k] = v
+    return out
 
 
 def utc_now() -> str:
@@ -108,6 +152,8 @@ class GitHubRepoProvider:
 # Storage Abstraction (local filesystem mirror or S3/MinIO)
 # ---------------------------------------------------------------------------
 class ObjectStore:
+    backend_name = "local-fs"
+
     def __init__(self, bucket: str, local_root: str):
         self.bucket = bucket
         self.local_root = Path(local_root)
@@ -120,11 +166,151 @@ class ObjectStore:
         target.write_bytes(data)
         return f"s3://{self.bucket}/{key}"
 
+    def list_objects(self, prefix: str = "") -> List[str]:
+        root = self.local_root / self.bucket
+        if not root.exists():
+            return []
+        return [
+            str(p.relative_to(root))
+            for p in sorted(root.rglob("*"))
+            if p.is_file() and str(p.relative_to(root)).startswith(prefix.lstrip("/"))
+        ]
+
     def get_object_path(self, s3_uri: str) -> Path:
         prefix = f"s3://{self.bucket}/"
         if not s3_uri.startswith(prefix):
             raise ValueError(f"Unsupported S3 URI: {s3_uri}")
         return self.local_root / self.bucket / s3_uri[len(prefix):]
+
+
+class MinIOObjectStore:
+    """Real S3 API adapter targeting MinIO (or AWS S3 when S3_ENDPOINT is omitted)."""
+
+    backend_name = "s3-minio"
+
+    def __init__(self, bucket: str, endpoint_url: str, access_key: str, secret_key: str):
+        self.bucket = bucket
+        self.endpoint_url = endpoint_url
+        self.client = boto3.client(
+            "s3",
+            endpoint_url=endpoint_url,
+            aws_access_key_id=access_key,
+            aws_secret_access_key=secret_key,
+            region_name=os.environ.get("AWS_REGION", "us-east-1"),
+        )
+        # Ensure landing zone bucket exists
+        try:
+            self.client.head_bucket(Bucket=bucket)
+        except ClientError:
+            self.client.create_bucket(Bucket=bucket)
+        # Enable bucket versioning best-effort
+        try:
+            self.client.put_bucket_versioning(
+                Bucket=bucket,
+                VersioningConfiguration={"Status": "Enabled"},
+            )
+        except Exception:
+            pass
+
+    def put_object(self, key: str, data: bytes) -> str:
+        key = key.lstrip("/")
+        self.client.put_object(Bucket=self.bucket, Key=key, Body=data)
+        return f"s3://{self.bucket}/{key}"
+
+    def list_objects(self, prefix: str = "") -> List[str]:
+        resp = self.client.list_objects_v2(Bucket=self.bucket, Prefix=prefix.lstrip("/"), MaxKeys=500)
+        return [o["Key"] for o in resp.get("Contents", [])]
+
+
+# ---------------------------------------------------------------------------
+# In-Cluster Kubernetes Client (Traefik Weighted Canary Router)
+# ---------------------------------------------------------------------------
+class TraefikK8sClient:
+    """Zero-dep Kubernetes API client patching TraefikService weights live."""
+
+    def __init__(self) -> None:
+        self.token_path = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
+        self.ca_path = Path("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
+        self.namespace = os.environ.get("TRAEFIK_NAMESPACE", "prod-sim")
+        self.service_name = os.environ.get("TRAEFIK_SERVICE_NAME", "quote-weighted-router")
+        self.probe_url = os.environ.get("CANARY_PROBE_URL", "")
+        self.enabled = self.token_path.is_file() and self.ca_path.is_file()
+
+    def _request(self, method: str, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        token = self.token_path.read_text(encoding="utf-8").strip()
+        url = (
+            f"https://kubernetes.default.svc/apis/traefik.io/v1alpha1/"
+            f"namespaces/{self.namespace}/traefikservices/{self.service_name}"
+        )
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        headers = {"Authorization": f"Bearer {token}"}
+        if data is not None:
+            headers["Content-Type"] = "application/merge-patch+json"
+        ctx = ssl.create_default_context(cafile=str(self.ca_path))
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        with urllib.request.urlopen(req, context=ctx, timeout=8) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def get_weights(self) -> Optional[Dict[str, int]]:
+        if not self.enabled:
+            return None
+        try:
+            obj = self._request("GET")
+            services = obj.get("spec", {}).get("weighted", {}).get("services", [])
+            return {s["name"]: int(s.get("weight", 0)) for s in services}
+        except Exception as exc:
+            return {"error": str(exc)}
+
+    def patch_weights(self, legacy_weight: int, rust_weight: int) -> Tuple[bool, str]:
+        if not self.enabled:
+            return False, "not running in-cluster (simulated weight only)"
+        try:
+            self._request(
+                "PATCH",
+                {
+                    "spec": {
+                        "weighted": {
+                            "services": [
+                                {"name": "legacy-quote-svc", "port": 8080, "weight": int(legacy_weight)},
+                                {"name": "rust-quote-svc", "port": 8080, "weight": int(rust_weight)},
+                            ]
+                        }
+                    }
+                },
+            )
+            return True, f"patched {self.service_name} to {legacy_weight}% legacy / {rust_weight}% rust"
+        except Exception as exc:
+            return False, f"traefik patch failed: {exc}"
+
+    def probe(self, count: int = 40) -> Dict[str, Any]:
+        if not self.probe_url:
+            return {"ok": False, "error": "CANARY_PROBE_URL not configured"}
+        counts: Counter = Counter()
+        latencies: List[float] = []
+        errors = 0
+        for _ in range(max(1, min(count, 200))):
+            t0 = time.perf_counter()
+            try:
+                with urllib.request.urlopen(self.probe_url, timeout=5) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    counts[payload.get("runtime", "unknown")] += 1
+            except Exception:
+                errors += 1
+            latencies.append((time.perf_counter() - t0) * 1000.0)
+        latencies.sort()
+        p50 = round(latencies[len(latencies) // 2], 2) if latencies else 0.0
+        p95 = round(latencies[int(0.95 * (len(latencies) - 1))], 2) if latencies else 0.0
+        total = max(1, count)
+        return {
+            "ok": True,
+            "total_requests": count,
+            "counts": dict(counts),
+            "errors": errors,
+            "error_rate_pct": round((errors / total) * 100.0, 2),
+            "p50_ms": p50,
+            "p95_ms": p95,
+            "live_weights": self.get_weights(),
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -264,6 +450,8 @@ DEFAULT_FEATURE_FLAGS = [
 
 
 class Database:
+    backend_name = "sqlite"
+
     def __init__(self, db_path: str):
         self.db_path = db_path
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -316,7 +504,116 @@ class Database:
     ) -> None:
         self.execute(
             "INSERT INTO audit_events (app_id, run_id, actor, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (app_id, run_id, actor, event_type, json.dumps(payload or {}), utc_now()),
+            (app_id, run_id, actor, event_type, json.dumps(payload or {}, default=_json_default), utc_now()),
+        )
+
+
+class PostgresDatabase:
+    """Real PostgreSQL 16 adapter matching schemas/migration-schema.sql."""
+
+    backend_name = "postgresql"
+
+    def __init__(self, db_url: str):
+        self.db_url = db_url
+        self._lock = threading.Lock()
+        self.conn = psycopg2.connect(db_url)
+        self.conn.autocommit = True
+        self._ensure_schema()
+
+    def _convert_sql(self, sql: str) -> str:
+        # Convert SQLite `?` placeholders and 0/1 booleans cleanly for Postgres
+        s = sql.replace("?", "%s")
+        # Map SQLite integer booleans in common literal clauses to Postgres booleans
+        s = re.sub(r"\bis_required\s*=\s*1\b", "is_required = TRUE", s)
+        s = re.sub(r"\bis_required\s*=\s*0\b", "is_required = FALSE", s)
+        return s
+
+    def _coerce_params(self, sql: str, params: Tuple[Any, ...]) -> Tuple[Any, ...]:
+        # Coerce 0/1 flags for PostgreSQL BOOLEAN columns safely based on column names in SQL
+        lower = sql.lower()
+        out = list(params)
+        if "insert into applications" in lower and len(out) >= 17:
+            out[14] = bool(out[14])  # is_reachable
+            out[16] = bool(out[16])  # is_read_only
+        elif "insert into freeze_checks" in lower and len(out) >= 7:
+            out[2] = bool(out[2])    # is_reachable
+            out[3] = bool(out[3])    # is_read_only
+            out[6] = bool(out[6])    # drift_detected
+        elif "update applications" in lower and "set is_reachable =" in lower and len(out) >= 1:
+            out[0] = bool(out[0])
+        elif "update applications" in lower and "set is_read_only =" in lower and len(out) >= 1:
+            out[0] = bool(out[0])
+        elif "insert into validation_jobs" in lower:
+            if len(out) == 5 and isinstance(out[3], int):
+                out[3] = bool(out[3])
+            elif len(out) >= 5 and isinstance(out[4], int):
+                out[4] = bool(out[4])
+        elif "update artifacts" in lower and "signed =" in lower and len(out) >= 7:
+            out[6] = bool(out[6])
+        elif "insert into artifacts" in lower and len(out) >= 9:
+            out[8] = bool(out[8])
+        elif "update feature_flags" in lower and len(out) >= 1:
+            out[0] = bool(out[0])
+        return tuple(out)
+
+    def _ensure_schema(self) -> None:
+        with self._lock:
+            with self.conn.cursor() as cur:
+                # Safe additive upgrades for Postgres initialized from earlier DDL
+                cur.execute("ALTER TABLE applications ADD COLUMN IF NOT EXISTS description TEXT")
+                cur.execute("ALTER TABLE applications ADD COLUMN IF NOT EXISTS repo_size_kb NUMERIC(12, 2)")
+                cur.execute("ALTER TABLE applications ADD COLUMN IF NOT EXISTS file_counts_json JSONB NOT NULL DEFAULT '{}'::jsonb")
+                cur.execute(
+                    """CREATE TABLE IF NOT EXISTS feature_flags (
+                        flag_key TEXT PRIMARY KEY,
+                        label TEXT NOT NULL,
+                        description TEXT,
+                        enabled BOOLEAN NOT NULL DEFAULT FALSE,
+                        updated_by TEXT NOT NULL DEFAULT 'system',
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )"""
+                )
+                for fk, label, desc, enabled in DEFAULT_FEATURE_FLAGS:
+                    cur.execute(
+                        """INSERT INTO feature_flags (flag_key, label, description, enabled, updated_by)
+                           VALUES (%s, %s, %s, %s, 'system')
+                           ON CONFLICT (flag_key) DO NOTHING""",
+                        (fk, label, desc, bool(enabled)),
+                    )
+
+    def execute(self, sql: str, params: Tuple[Any, ...] = ()) -> None:
+        pg_sql = self._convert_sql(sql)
+        pg_params = self._coerce_params(sql, params)
+        with self._lock:
+            with self.conn.cursor() as cur:
+                cur.execute(pg_sql, pg_params)
+
+    def query_one(self, sql: str, params: Tuple[Any, ...] = ()) -> Optional[Dict[str, Any]]:
+        pg_sql = self._convert_sql(sql)
+        with self._lock:
+            with self.conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(pg_sql, params)
+                row = cur.fetchone()
+                return _pg_row(dict(row)) if row else None
+
+    def query_all(self, sql: str, params: Tuple[Any, ...] = ()) -> List[Dict[str, Any]]:
+        pg_sql = self._convert_sql(sql)
+        with self._lock:
+            with self.conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(pg_sql, params)
+                return [_pg_row(dict(r)) for r in cur.fetchall()]
+
+    def log_audit(
+        self,
+        actor: str,
+        event_type: str,
+        app_id: Optional[str] = None,
+        run_id: Optional[str] = None,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        self.execute(
+            "INSERT INTO audit_events (app_id, run_id, actor, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (app_id, run_id, actor, event_type, json.dumps(payload or {}, default=_json_default), utc_now()),
         )
 
 
@@ -368,12 +665,50 @@ def normalize_job(row: Dict[str, Any]) -> Dict[str, Any]:
 class PipelineApp:
     REQUIRED_JOBS = ["RUST_ANYTHING_GATE", "LEAN_ALLIUM", "UNIT_BDD", "SECURITY_QUALITY", "PERF_CONTRACT_DAST"]
 
-    def __init__(self, db_path: str, storage_root: str, bucket: str, ui_dir: str):
-        self.db = Database(db_path)
-        self.store = ObjectStore(bucket=bucket, local_root=storage_root)
+    def __init__(
+        self,
+        db_path: str,
+        storage_root: str,
+        bucket: str,
+        ui_dir: str,
+        db_url: Optional[str] = None,
+        s3_endpoint: Optional[str] = None,
+        s3_access_key: Optional[str] = None,
+        s3_secret_key: Optional[str] = None,
+    ):
+        if db_url and db_url.startswith(("postgres://", "postgresql://")) and HAS_PSYCOPG2:
+            self.db = PostgresDatabase(db_url)
+        else:
+            self.db = Database(db_path)
+        if s3_endpoint and HAS_BOTO3:
+            self.store = MinIOObjectStore(
+                bucket=bucket,
+                endpoint_url=s3_endpoint,
+                access_key=s3_access_key or "minioadmin",
+                secret_key=s3_secret_key or "minioadmin123",
+            )
+        else:
+            self.store = ObjectStore(bucket=bucket, local_root=storage_root)
+        self.traefik = TraefikK8sClient()
         self.ui_dir = Path(ui_dir)
         self.local_provider = LocalMockRepoProvider(os.getcwd())
         self.github_provider = GitHubRepoProvider()
+
+    def system_status(self) -> Dict[str, Any]:
+        s3_objects = 0
+        try:
+            s3_objects = len(self.store.list_objects())
+        except Exception:
+            s3_objects = -1
+        return {
+            "db_backend": self.db.backend_name,
+            "storage_backend": self.store.backend_name,
+            "bucket": self.store.bucket,
+            "s3_object_count": s3_objects,
+            "k8s_traefik_enabled": self.traefik.enabled,
+            "live_traefik_weights": self.traefik.get_weights(),
+            "canary_probe_configured": bool(self.traefik.probe_url),
+        }
 
     def _provider_for(self, app_row: Dict[str, Any]):
         if app_row.get("provider_type") == "GITHUB":
@@ -652,8 +987,8 @@ class PipelineApp:
         for job_type in self.REQUIRED_JOBS:
             self.db.execute(
                 """INSERT INTO validation_jobs (job_id, run_id, job_type, status, is_required, attempt, updated_at)
-                   VALUES (?, ?, ?, 'QUEUED', 1, 1, ?)""",
-                (str(uuid.uuid4()), run_id, job_type, now),
+                   VALUES (?, ?, ?, 'QUEUED', ?, 1, ?)""",
+                (str(uuid.uuid4()), run_id, job_type, 1, now),
             )
         # Reset drift flag once a full re-run pins the new SHA
         if row["freeze_state"] == "DRIFT_DETECTED":
@@ -930,14 +1265,48 @@ class PipelineApp:
             "UPDATE migration_runs SET overall_stage = ?, completed_at = COALESCE(?, completed_at), updated_at = ? WHERE run_id = ?",
             (overall_stage, completed_at, now, run_id),
         )
+        patched, patch_msg = self.traefik.patch_weights(100 - rust_weight, rust_weight)
         self.db.log_audit(
             actor=body.get("actor", "rollout-controller"),
             event_type="AUTO_ROLLBACK" if rollback_reason else ("ROLLOUT_PROMOTED" if rust_weight == 100 else "ROLLOUT_WEIGHT_CHANGED"),
             app_id=run["app_id"],
             run_id=run_id,
-            payload={"legacy_weight": 100 - rust_weight, "rust_weight": rust_weight, "status": status, "rollback_reason": rollback_reason},
+            payload={
+                "legacy_weight": 100 - rust_weight,
+                "rust_weight": rust_weight,
+                "status": status,
+                "rollback_reason": rollback_reason,
+                "traefik_patched": patched,
+                "traefik_note": patch_msg,
+            },
         )
-        return 200, self.get_run_detail(run_id)
+        detail = self.get_run_detail(run_id)
+        detail["traefik_sync"] = {"patched": patched, "note": patch_msg}
+        return 200, detail
+
+    def probe_rollout(self, run_id: str, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        run = self.db.query_one("SELECT * FROM migration_runs WHERE run_id = ?", (run_id,))
+        if not run:
+            return 404, {"error": "Migration run not found"}
+        count = int(body.get("count", 40))
+        probe = self.traefik.probe(count=count)
+        if probe.get("ok"):
+            latest = self.db.query_one(
+                "SELECT * FROM rollouts WHERE run_id = ? ORDER BY updated_at DESC LIMIT 1", (run_id,)
+            )
+            if latest:
+                self.db.execute(
+                    "UPDATE rollouts SET error_rate_pct = ?, p95_latency_ms = ?, updated_at = ? WHERE rollout_id = ?",
+                    (probe["error_rate_pct"], probe["p95_ms"], utc_now(), latest["rollout_id"]),
+                )
+            self.db.log_audit(
+                actor="traffic-probe",
+                event_type="TRAFFIC_PROBED",
+                app_id=run["app_id"],
+                run_id=run_id,
+                payload=probe,
+            )
+        return 200, probe
 
     def pause_rollout(self, run_id: str, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         latest = self.db.query_one(
@@ -997,7 +1366,7 @@ class PipelineApp:
                 "event_type": et,
                 "app_id": ev.get("app_id"),
                 "run_id": ev.get("run_id"),
-                "message": f"{et} | app={ev.get('app_id') or '-'} run={(ev.get('run_id') or '-')[:8]} | {ev['payload_json']}",
+                "message": f"{et} | app={ev.get('app_id') or '-'} run={(ev.get('run_id') or '-')[:8]} | {json.dumps(ev['payload_json']) if isinstance(ev['payload_json'], dict) else ev['payload_json']}",
             })
         return logs
 
@@ -1070,7 +1439,7 @@ def make_handler(app: PipelineApp):
                 super().log_message(fmt, *args)
 
         def _send_json(self, code: int, payload: Any) -> None:
-            raw = json.dumps(payload, indent=2).encode("utf-8")
+            raw = json.dumps(payload, indent=2, default=_json_default).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
@@ -1167,6 +1536,9 @@ def make_handler(app: PipelineApp):
             if path == "/api/v1/logs":
                 self._send_json(200, {"logs": app.list_logs(qs)})
                 return
+            if path == "/api/v1/system/status":
+                self._send_json(200, app.system_status())
+                return
 
             self._send_json(404, {"error": f"Unknown route: {path}"})
 
@@ -1219,6 +1591,11 @@ def make_handler(app: PipelineApp):
                 code, res = app.pause_rollout(m.group(1), body)
                 self._send_json(code, res)
                 return
+            m = re.fullmatch(r"/api/v1/runs/([^/]+)/rollout/probe", path)
+            if m:
+                code, res = app.probe_rollout(m.group(1), body)
+                self._send_json(code, res)
+                return
             m = re.fullmatch(r"/api/v1/flags/([^/]+)", path)
             if m:
                 code, res = app.set_flag(m.group(1), body)
@@ -1239,9 +1616,18 @@ def main() -> None:
     bucket = os.environ.get("S3_BUCKET", "rustification-landing")
     ui_dir = os.environ.get("ADMIN_UI_DIR", str(repo_root / "services" / "admin-ui"))
 
-    app = PipelineApp(db_path=db_path, storage_root=storage_root, bucket=bucket, ui_dir=ui_dir)
+    app = PipelineApp(
+        db_path=db_path,
+        storage_root=storage_root,
+        bucket=bucket,
+        ui_dir=ui_dir,
+        db_url=os.environ.get("DB_URL"),
+        s3_endpoint=os.environ.get("S3_ENDPOINT"),
+        s3_access_key=os.environ.get("S3_ACCESS_KEY"),
+        s3_secret_key=os.environ.get("S3_SECRET_KEY"),
+    )
     server = ThreadingHTTPServer(("0.0.0.0", port), make_handler(app))
-    print(f"intake-api listening on http://0.0.0.0:{port}  (Admin UI: http://localhost:{port}/admin)")
+    print(f"intake-api listening on http://0.0.0.0:{port}  db={app.db.backend_name}  store={app.store.backend_name}  k8s={app.traefik.enabled}")
     server.serve_forever()
 
 

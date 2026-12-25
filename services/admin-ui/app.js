@@ -85,7 +85,20 @@ function renderBreadcrumbs() {
   }
 }
 
+async function loadSystemStatus() {
+  try {
+    const s = await api('/api/v1/system/status');
+    const el = document.getElementById('sysStatusPills');
+    el.innerHTML = `
+      <span class="badge ${s.db_backend === 'postgresql' ? 'badge-green' : 'badge-amber'}">DB: ${esc(s.db_backend)}</span>
+      <span class="badge ${s.storage_backend === 's3-minio' ? 'badge-green' : 'badge-amber'}">S3: ${esc(s.storage_backend)} (${s.s3_object_count >= 0 ? s.s3_object_count : '?'})</span>
+      <span class="badge ${s.k8s_traefik_enabled ? 'badge-blue' : 'badge-gray'}">Traefik: ${s.k8s_traefik_enabled ? 'live' : 'sim'}</span>
+    `;
+  } catch (_) {}
+}
+
 async function loadDashboard() {
+  await loadSystemStatus();
   const [exec, appsRes] = await Promise.all([
     api('/api/v1/reports/executive'),
     api('/api/v1/apps'),
@@ -297,7 +310,10 @@ function renderRunDetail() {
     <div class="weight-controls">
       ${[0, 1, 10, 70, 100].map(w => `<button class="btn ${w === 100 ? 'btn-success' : 'btn-secondary'}" onclick="setWeight('${esc(r.run_id)}', ${w})">${w === 0 ? '0% Shadow' : w + '% Rust'}</button>`).join('')}
       <button class="btn btn-danger" onclick="setWeight('${esc(r.run_id)}', 0, true)">Emergency Rollback (0%)</button>
+      <button class="btn btn-primary" onclick="probeTraffic('${esc(r.run_id)}')">Send 40 Live Test Requests</button>
     </div>
+    <div id="probeResultBox"></div>
+    ${r.traefik_sync ? `<p class="hint">Traefik sync: <strong>${r.traefik_sync.patched ? 'LIVE PATCHED' : 'SIMULATED'}</strong> — ${esc(r.traefik_sync.note)}</p>` : ''}
   `;
 
   const hist = r.rollout_history || [];
@@ -329,7 +345,7 @@ async function loadGovernance() {
       <td class="mono">${esc(ev.app_id || '—')}</td>
       <td class="mono">${ev.run_id ? esc(ev.run_id.slice(0, 8)) : '—'}</td>
       <td>${esc(ev.actor)}</td>
-      <td class="mono" style="max-width:340px;word-break:break-word">${esc(ev.payload_json)}</td>
+      <td class="mono" style="max-width:340px;word-break:break-word">${esc(typeof ev.payload_json === 'object' ? JSON.stringify(ev.payload_json) : ev.payload_json)}</td>
     </tr>
   `).join('');
 
@@ -380,6 +396,25 @@ window.decideReadiness = async (runId, decision) => {
 window.setWeight = async (runId, rustWeight, isRollback = false) => {
   state.selectedRun = await api(`/api/v1/runs/${runId}/rollout/weight`, { method: 'POST', body: JSON.stringify({ rust_weight: rustWeight, is_rollback: isRollback }) });
   renderRunDetail();
+};
+window.probeTraffic = async (runId) => {
+  const box = document.getElementById('probeResultBox');
+  if (box) box.innerHTML = '<p class="hint">Sending 40 live requests through Traefik weighted router…</p>';
+  const res = await api(`/api/v1/runs/${runId}/rollout/probe`, { method: 'POST', body: JSON.stringify({ count: 40 }) });
+  if (!res.ok) {
+    if (box) box.innerHTML = `<p style="color:#991b1b;font-size:12.5px">${esc(res.error || 'Probe failed')}</p>`;
+    return;
+  }
+  const counts = Object.entries(res.counts || {}).map(([k, v]) => `<strong>${esc(k)}</strong>: ${v}`).join(' &nbsp;|&nbsp; ');
+  if (box) {
+    box.innerHTML = `<div class="meta-bar" style="margin-top:8px">
+      <span><strong>Observed (40 reqs):</strong> ${counts}</span>
+      <span><strong>p50:</strong> ${res.p50_ms} ms</span>
+      <span><strong>p95:</strong> ${res.p95_ms} ms</span>
+      <span><strong>Errors:</strong> ${res.errors} (${res.error_rate_pct}%)</span>
+      <span><strong>Live Traefik:</strong> <span class="mono">${esc(JSON.stringify(res.live_weights))}</span></span>
+    </div>`;
+  }
 };
 window.toggleFlag = async (flagKey, enabled) => {
   await api(`/api/v1/flags/${flagKey}`, { method: 'POST', body: JSON.stringify({ enabled, actor: 'admin-ui' }) });
