@@ -110,6 +110,25 @@ def run_conversion(args: argparse.Namespace) -> Dict[str, Any]:
             status = "NOT_VALIDATED" if args.force_not_validated else "VALIDATED"
             obligations = 2 if args.force_not_validated else 0
             matched_cases = 10 if args.force_not_validated else 12
+        elif args.mode == "ollama":
+            harness = Path(__file__).parent / "ollama_agent.py"
+            java_candidates = sorted(origin_dir.rglob("*.java"))
+            if not java_candidates:
+                raise RuntimeError("No .java source file found in origin snapshot for --mode ollama")
+            model = os.environ.get("OLLAMA_MODEL", "")
+            cmd = [
+                "python3", str(harness),
+                "--convert-file", str(java_candidates[0]),
+                "--out", str(rust_out),
+                "--rounds", str(args.rounds),
+            ]
+            if model:
+                cmd.extend(["--model", model])
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            harness_report = json.loads(proc.stdout) if proc.stdout.strip() else {}
+            status = harness_report.get("status", "NOT_VALIDATED")
+            obligations = 0 if status == "VALIDATED" else 1
+            matched_cases = 3 if harness_report.get("parity_passed") else 0
         else:
             if not rust_anything_bin:
                 raise RuntimeError(
@@ -187,7 +206,8 @@ def main() -> None:
     c.add_argument("--s3-origin-uri", required=True)
     c.add_argument("--s3-dest-prefix", required=True)
     c.add_argument("--s3-reports-prefix", required=True)
-    c.add_argument("--mode", choices=["fixture", "agent"], default="fixture")
+    c.add_argument("--mode", choices=["fixture", "ollama", "agent"], default="fixture")
+    c.add_argument("--rounds", type=int, default=4)
     c.add_argument("--fixture-dir", default="samples/rust-fixture")
     c.add_argument("--storage-root", default="tmp/s3")
     c.add_argument("--bucket", default="rustification-landing")
