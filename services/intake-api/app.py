@@ -1101,7 +1101,8 @@ def make_handler(app: PipelineApp):
 
 def main() -> None:
     port = int(os.environ.get("PORT", "8080"))
-    repo_root = Path(__file__).resolve().parents[2]
+    resolved = Path(__file__).resolve()
+    repo_root = resolved.parents[2] if len(resolved.parents) > 2 else resolved.parent
     db_path = os.environ.get("SQLITE_PATH", str(repo_root / "tmp" / "rustify.db"))
     storage_root = os.environ.get("STORAGE_ROOT", str(repo_root / "tmp" / "s3"))
     bucket = os.environ.get("S3_BUCKET", "rustification-landing")

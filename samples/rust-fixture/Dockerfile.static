@@ -1,9 +1,10 @@
-# Multi-stage runtime-free static Rust image (no JVM, no .NET CLR, ~10 MB)
+# Multi-stage runtime-free static Rust image (no JVM, no .NET CLR, ~1-5 MB)
 FROM rust:1.85-alpine AS builder
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY Cargo.toml ./
 COPY src ./src
+ENV RUSTFLAGS="-C target-feature=+crt-static"
 RUN cargo build --release
 
 FROM scratch

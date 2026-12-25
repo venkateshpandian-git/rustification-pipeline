@@ -231,3 +231,17 @@ spec:
                 name: intake-api
                 port:
                   number: 8080
+          - path: /api/v1/audit
+            pathType: Prefix
+            backend:
+              service:
+                name: intake-api
+                port:
+                  number: 8080
+          - path: /
+            pathType: Exact
+            backend:
+              service:
+                name: intake-api
+                port:
+                  number: 8080

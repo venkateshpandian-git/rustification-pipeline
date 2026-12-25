@@ -1,4 +1,6 @@
 # k3d single-node K3s configuration for low-RAM local simulation (Podman backend)
+# NOTE: Uses `k3d image import` instead of `registries.create` because Podman
+# forbids creating a network named "bridge", which k3d's managed registry requests.
 apiVersion: k3d.io/v1alpha5
 kind: Simple
 metadata:
@@ -7,15 +9,10 @@ servers: 1
 agents: 0
 image: rancher/k3s:v1.31.4-k3s1
 ports:
-  # Traefik HTTP ingress -> localhost:8080 (Admin UI + Canary Traffic)
-  - port: 8080:80
+  # Traefik HTTP ingress -> localhost:8088 (avoids collision with anything on :8080)
+  - port: 8088:80
     nodeFilters:
       - loadbalancer
-registries:
-  create:
-    name: rustify-registry.localhost
-    host: "127.0.0.1"
-    hostPort: "5111"
 options:
   k3s:
     extraArgs:
