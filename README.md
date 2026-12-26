@@ -25,6 +25,7 @@ Documentation, implementation plan, technical specifications, schemas, and archi
 ### Architecture & Planning
 - [docs/architecture.md](docs/architecture.md) — End-to-end architecture, Local vs. AWS (without MSK) vs. AWS (with MSK) comparison, component parity table, and key architectural decisions
 - [docs/implementation-plan.md](docs/implementation-plan.md) — Phased roadmap (M0–M4), local RAM budget (`podman machine` sizing), target repo layout for code scaffolding, and exit criteria
+- [docs/gaps-and-backlog.md](docs/gaps-and-backlog.md) — Honest tracking of current POC gaps (ingestion, Step Functions wiring, K8s Jobs, metrics, AWS IaC) and planned fixes
 
 ### Technical Specifications
 - [01 — Intake, Code Freeze & Versioning](docs/specs/01-intake-and-freeze.md) — Repo onboarding, `RepoProvider` abstraction (local fixtures vs. GitHub API), read-only freeze check, drift detection, and tagging (`v1.2.0`, `v1.2.0-freeze`, `v1.2.0-zdp1`, `v1.2.0-rs1`)
